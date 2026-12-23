@@ -1,8 +1,12 @@
 use nebfs::{File, VirtualFile};
 
 pub mod config;
+pub mod data;
+pub mod registry;
 
 pub use config::*;
+pub use data::*;
+pub use registry::*;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
