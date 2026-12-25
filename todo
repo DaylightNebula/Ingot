@@ -1,0 +1,11 @@
+[ ] Multidep compilations
+[x] Multifile compilations
+[ ] Populate package hashes on build
+[ ] Save package tree in a kind of state file (used to track diff and hashes for builds) (place in target directory)
+[ ] Build from cargo deps
+[ ] Build from local deps (needs method to track if changes occured, maybe last saved time?)
+[ ] Build from git (auto pull if commit not set, use local git)
+
+[ ] Standardized maven style remote repos
+[ ] Save builds to VirtualFile folder (default to local shared folder, can take other writable file backends like S3)
+[ ] Make sure builds track there build time instead of tracking off of last saved time

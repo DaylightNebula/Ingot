@@ -40,18 +40,18 @@ async fn main() -> anyhow::Result<()> {
     let content = file.read_string(None).await?;
     let config: Config = toml::from_str(&content)?;
 
-    // resolve the root package from our config
-    let package = resolver::resolve(&config, &file)?;
+    // resolve the root package and target from our config
+    let root = file.parent()?;
+    let (package_type, target) = find_target(root).await?;
+    let package = resolver::resolve(&config, &file, package_type)?;
 
     // dispatch command
-    let root = file.parent()?;
     match args.command {
         Command::Build => {
             let backend = LocalFileBackend::new()?;
             let settings = CompilerSettings::dev();
 
             // get target path
-            let target = find_target(root).await?;
             let target = backend.resolve_path(&target);
 
             // get output path
@@ -69,13 +69,13 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn find_target(root: VirtualFile) -> anyhow::Result<VirtualFile> {
+async fn find_target(root: VirtualFile) -> anyhow::Result<(PackageType, VirtualFile)> {
     let mut main = root.clone();
     main.extend([PathElement::Path("src".into()), PathElement::Path("main.rs".into())].into_iter());
     let mut lib = root.clone();
     lib.extend([PathElement::Path("src".into()), PathElement::Path("lib.rs".into())].into_iter());
 
-    if main.metadata().await.is_ok() { return Ok(main) }
-    else if lib.metadata().await.is_ok() { return Ok(lib) }
+    if main.metadata().await.is_ok() { return Ok((PackageType::Bin, main)) }
+    else if lib.metadata().await.is_ok() { return Ok((PackageType::Lib, lib)) }
     else { anyhow::bail!("Failed to find target src/main or src/lib") }
 }
