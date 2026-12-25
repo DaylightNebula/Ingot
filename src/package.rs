@@ -2,6 +2,9 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 use derive_more::Constructor;
 use getset::{CopyGetters, Getters};
+use serde::{Deserialize, Serialize};
+
+use crate::CompilerSettings;
 
 /// The internal representation of a package we need to build including what the package is,
 /// how to build it, its content hash, its links and finally dependencies.
@@ -65,33 +68,10 @@ pub struct BuildUnit {
     target_architecture: String,
     #[getset(get = "pub")]
     rustc_version: String,
-    #[getset(get_copy = "pub")]
+    #[getset(get = "pub")]
     compiler_settings: CompilerSettings,
     #[getset(get_copy = "pub")]
     hash: [u8; 32]
-}
-
-/// A representation of how we are telling rustc to build a package.  Includes
-/// all information the compiler may need to know like optimization info, debug
-/// settings, lto, and the panic strategy.
-#[derive(Constructor, CopyGetters, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CompilerSettings {
-    #[getset(get_copy = "pub")]
-    opt_level: OptLevel,
-    #[getset(get_copy = "pub")]
-    debug_info: DebugInfo,
-    #[getset(get_copy = "pub")]
-    panic: PanicStrategy,
-    #[getset(get_copy = "pub")]
-    strip: Strip,
-    #[getset(get_copy = "pub")]
-    lto: Lto,
-    #[getset(get_copy = "pub")]
-    codegen_units: u32,
-    #[getset(get_copy = "pub")]
-    debug_assertions: bool,
-    #[getset(get_copy = "pub")]
-    overflow_checks: bool
 }
 
 /// Answers the question: where am I getting the source to build this package?
@@ -115,6 +95,7 @@ pub enum DependencyKind {
 /// do not need to worry about this kind of package resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PackageType {
+    Bin,
     Lib,
     Rlib,
     ProcMacro,
@@ -122,10 +103,16 @@ pub enum PackageType {
 }
 
 /// What edition of rust are we using for this package?
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Edition {
-    E2015, E2018,
-    E2021, E2024
+    #[serde(rename = "2015")]
+    E2015,
+    #[serde(rename = "2018")]
+    E2018,
+    #[serde(rename = "2021")]
+    E2021,
+    #[serde(rename = "2024")]
+    E2024
 }
 
 /// What rustc optimization level are we using for this package?

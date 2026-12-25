@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use getset::Getters;
 use serde::{Serialize, Deserialize};
 
+use crate::Edition;
+
 #[derive(Debug, Serialize, Deserialize, Getters)]
 pub struct Config {
     #[getset(get = "pub")]
@@ -25,7 +27,7 @@ pub struct PackageConfig {
     #[getset(get = "pub")]
     version: String,
     #[getset(get = "pub")]
-    edition: String
+    edition: Edition
 }
 
 #[derive(Debug, Serialize, Deserialize, Getters)]

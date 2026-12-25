@@ -13,3 +13,4 @@ anyhow = "1.0.105"
 tokio = { version = "1.54.2", features = ["full"] }
 semver = "1.0.28"
 derive_more = { version = "2.1.1", features = ["constructor"] }
+clap = { version = "4.6.10", features = ["derive"] }
