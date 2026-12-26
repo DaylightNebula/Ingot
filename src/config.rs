@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, path::PathBuf};
 
 use getset::Getters;
 use serde::{Serialize, Deserialize};
@@ -25,7 +25,7 @@ pub struct PackageConfig {
     #[getset(get = "pub")]
     name: String,
     #[getset(get = "pub")]
-    version: String,
+    version: semver::Version,
     #[getset(get = "pub")]
     edition: Edition
 }
@@ -39,24 +39,24 @@ pub struct RepositoryConfig {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DependencyConfig {
-    VersionOnly(String),
+    VersionOnly(semver::Version),
     Local {
-        path: String,
+        path: PathBuf,
         #[serde(default)]
         features: Vec<String>
     },
     Remote {
-        version: String,
+        version: semver::Version,
         #[serde(default)]
         repository: Option<String>,
         #[serde(default)]
         features: Vec<String>
     },
     Git {
-        git: String,
+        url: String,
         commit: String,
         #[serde(default)]
-        repository: Option<String>,
+        branch: Option<String>,
         #[serde(default)]
         features: Vec<String>
     }

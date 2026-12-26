@@ -4,12 +4,14 @@ use nebfs::{File, LocalFileBackend, PathElement, VirtualFile};
 pub mod compiler;
 pub mod config;
 pub mod package;
+pub mod project;
 pub mod registry;
 pub mod resolver;
 
 pub use compiler::*;
 pub use config::*;
 pub use package::*;
+pub use project::*;
 pub use registry::*;
 pub use resolver::*;
 
@@ -42,8 +44,8 @@ async fn main() -> anyhow::Result<()> {
 
     // resolve the root package and target from our config
     let root = file.parent()?;
-    let (package_type, target) = find_target(root).await?;
-    let package = resolver::resolve(&config, &file, package_type)?;
+    let target = find_target(&root).await?;
+    let project = Project::from_config(&config, &root)?;
 
     // dispatch command
     match args.command {
@@ -60,7 +62,7 @@ async fn main() -> anyhow::Result<()> {
             output.append(PathElement::Path(settings.prefix().into()));
             let output = backend.resolve_path(&output);
 
-            let final_file = settings.compile(package, target, output).await?;
+            let final_file = settings.compile(project.root(), target, output).await?;
             println!("Build complete and saved to {:?}", final_file);
         },
         x => println!("TODO command \"{x:?}\"")
@@ -69,13 +71,13 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn find_target(root: VirtualFile) -> anyhow::Result<(PackageType, VirtualFile)> {
+async fn find_target(root: &VirtualFile) -> anyhow::Result<VirtualFile> {
     let mut main = root.clone();
     main.extend([PathElement::Path("src".into()), PathElement::Path("main.rs".into())].into_iter());
     let mut lib = root.clone();
     lib.extend([PathElement::Path("src".into()), PathElement::Path("lib.rs".into())].into_iter());
 
-    if main.metadata().await.is_ok() { return Ok((PackageType::Bin, main)) }
-    else if lib.metadata().await.is_ok() { return Ok((PackageType::Lib, lib)) }
+    if main.metadata().await.is_ok() { return Ok(main) }
+    else if lib.metadata().await.is_ok() { return Ok(lib) }
     else { anyhow::bail!("Failed to find target src/main or src/lib") }
 }

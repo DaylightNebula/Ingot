@@ -61,7 +61,7 @@ impl CompilerSettings {
     /// * rustc fails to compile the package.
     pub async fn compile(
         &self,
-        package: Package,
+        package: &Package,
         target_path: PathBuf,
         output_path: PathBuf
     ) -> anyhow::Result<PathBuf> {

@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{path::PathBuf};
 
 use derive_more::Constructor;
 use getset::{CopyGetters, Getters};
@@ -19,7 +19,7 @@ pub struct Package {
     #[getset(get_copy = "pub")]
     package_type: PackageType,
     #[getset(get = "pub")]
-    lib_root: Option<PathBuf>,
+    local_path: PathBuf,
     #[getset(get = "pub")]
     build_script: Option<PathBuf>,
     #[getset(get = "pub")]
@@ -27,7 +27,7 @@ pub struct Package {
     #[getset(get = "pub")]
     content_hash: String,
     #[getset(get = "pub")]
-    dependencies: Vec<ResolvedDependency>
+    dependencies: Vec<Dependency>
 }
 
 /// The identifier of a package containg its basic information including
@@ -46,11 +46,11 @@ pub struct PackageId {
 /// A dependency of a package including its ID, the external name of the package
 /// and what kind of dependency it is.
 #[derive(Constructor, Getters, CopyGetters, Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ResolvedDependency {
+pub struct Dependency {
     #[getset(get = "pub")]
     package: PackageId,
     #[getset(get = "pub")]
-    extern_name: String,
+    features: Vec<String>,
     #[getset(get_copy = "pub")]
     kind: DependencyKind
 }
@@ -63,24 +63,22 @@ pub struct BuildUnit {
     #[getset(get = "pub")]
     package: PackageId,
     #[getset(get = "pub")]
-    features: BTreeSet<String>,
+    features: Vec<String>,
     #[getset(get = "pub")]
     target_architecture: String,
     #[getset(get = "pub")]
     rustc_version: String,
     #[getset(get = "pub")]
     compiler_settings: CompilerSettings,
-    #[getset(get_copy = "pub")]
-    hash: [u8; 32]
 }
 
 /// Answers the question: where am I getting the source to build this package?
 /// These packages can come from the local system, cargo, git or a remote url.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PackageSource {
+    Cargo,
     Local { path: PathBuf },
     Remote { url: String },
-    Cargo { repo: String },
     Git { url: String, commit: String, branch: Option<String> }
 }
 
