@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use getset::Getters;
 use nebfs::{LocalFileBackend, VirtualFile};
 
-use crate::{Config, Dependency, DependencyConfig, DependencyKind, Package, PackageId, PackageSource, PackageType};
+use crate::{Config, Dependency, DependencyConfig, DependencyKind, Package, PackageId, PackageSource, PackageType, PackageResolver};
 
 #[derive(Debug, Getters)]
 pub struct Project {
@@ -77,7 +77,7 @@ impl Project {
     }
 
     pub fn is_fully_resolved(&self) -> bool {
-        !self.unresolved.is_empty()
+        self.unresolved.is_empty()
     }
 
     pub fn extract_dependency(
@@ -122,22 +122,34 @@ impl Project {
         Dependency::new(package, features, DependencyKind::Normal)
     }
 
-    pub async fn resolve_step(&mut self) -> anyhow::Result<()> {
+    pub async fn resolve_project(&mut self, resolver: &mut PackageResolver) -> anyhow::Result<()> {
+        while !self.is_fully_resolved() {
+            self.resolve_step(resolver).await?;
+        }
+
+        Ok(())
+    }
+
+    pub async fn resolve_step(&mut self, resolver: &mut PackageResolver) -> anyhow::Result<()> {
         let to_resolve = self.unresolved.clone();
         self.unresolved.clear();
 
         for resolve in to_resolve.into_iter() {
             if self.packages().contains_key(&resolve) { continue }
+
+            let package = resolver.resolve(&resolve).await?;
+
+            // queue the dependencies of this package for the next step
+            let dependencies = package.dependencies()
+                .iter()
+                .map(|dependency| dependency.package().clone());
+            self.unresolved.extend(dependencies);
+
+            self.packages.insert(resolve, package);
         }
 
         Ok(())
     }
 
-    pub async fn resolve_complete(&mut self) -> anyhow::Result<()> {
-        while !self.is_fully_resolved() {
-            self.resolve_step().await?;
-        }
 
-        Ok(())
-    }
 }

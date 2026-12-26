@@ -5,14 +5,12 @@ pub mod compiler;
 pub mod config;
 pub mod package;
 pub mod project;
-pub mod registry;
 pub mod resolver;
 
 pub use compiler::*;
 pub use config::*;
 pub use package::*;
 pub use project::*;
-pub use registry::*;
 pub use resolver::*;
 
 #[derive(Debug, Parser)]
@@ -42,10 +40,18 @@ async fn main() -> anyhow::Result<()> {
     let content = file.read_string(None).await?;
     let config: Config = toml::from_str(&content)?;
 
-    // resolve the root package and target from our config
+    // find local folders
     let root = file.parent()?;
+    let mut local_dep_store = root.clone();
+    local_dep_store.append(PathElement::Path("target".into())); // todo move me to central folder w/ override
+
+    // setup resolver
+    let mut resolver = PackageResolver::new(local_dep_store);
+
+    // resolve the root package and target from our config
     let target = find_target(&root).await?;
-    let project = Project::from_config(&config, &root)?;
+    let mut project = Project::from_config(&config, &root)?;
+    project.resolve_project(&mut resolver).await?;
 
     // dispatch command
     match args.command {
@@ -57,7 +63,7 @@ async fn main() -> anyhow::Result<()> {
             let target = backend.resolve_path(&target);
 
             // get output path
-            let mut output = file.parent()?;
+            let mut output = root.clone();
             output.append(PathElement::Path("target".into()));
             output.append(PathElement::Path(settings.prefix().into()));
             let output = backend.resolve_path(&output);

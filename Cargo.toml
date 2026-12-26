@@ -15,3 +15,7 @@ semver = { version = "1.0.28", features = ["serde"] }
 derive_more = { version = "2.1.1", features = ["constructor"] }
 clap = { version = "4.6.10", features = ["derive"] }
 reqwest = "0.13.5"
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+flate2 = "1.1.11"
+tar = "0.4.47"
