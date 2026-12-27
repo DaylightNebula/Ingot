@@ -1,0 +1,228 @@
+use std::{collections::BTreeSet, fs, path::Path};
+
+use anyhow::Context;
+use semver::{Version, VersionReq};
+use serde::{Deserialize, Serialize};
+
+use crate::hash_bytes;
+
+/// Version of the lock file format, other versions are ignored and replaced.
+const LOCK_VERSION: u32 = 1;
+
+/// How crates.io is written in `Cargo.lock`.
+const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+/// Versions that were selected by the last build, so later ones select the same.
+///
+/// Fields:
+/// * version: Version of the format.
+/// * cargo_lock: Hash of the `Cargo.lock` this was created from, if there was one.
+/// * packages: Every selected package, sorted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockFile {
+    version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cargo_lock: Option<String>,
+    #[serde(default, rename = "package")]
+    packages: BTreeSet<LockedPackage>
+}
+
+/// A selected version of a package.
+///
+/// Fields:
+/// * name: Name of the package.
+/// * version: Selected version.
+/// * checksum: SHA-256 of its `.crate` file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LockedPackage {
+    pub name: String,
+    pub version: Version,
+    pub checksum: String
+}
+
+/// The parts of `Cargo.lock` that are used.
+#[derive(Debug, Deserialize)]
+struct CargoLock {
+    #[serde(default)]
+    package: Vec<CargoLockPackage>
+}
+
+/// A package in `Cargo.lock`, local ones have no source or checksum.
+#[derive(Debug, Deserialize)]
+struct CargoLockPackage {
+    name: String,
+    version: Version,
+    source: Option<String>,
+    checksum: Option<String>
+}
+
+impl LockFile {
+    /// Loads the lock file of a project.
+    ///
+    /// Starts from `Cargo.lock` instead if there is no usable lock file, or if `Cargo.lock` changed
+    /// since the lock file was created.
+    ///
+    /// # Parameters
+    /// * path: Lock file of ingot.
+    /// * cargo_lock: `Cargo.lock` of the project, does not need to exist.
+    ///
+    /// # Errors
+    /// * `Cargo.lock` exists but cannot be parsed.
+    pub fn load(path: &Path, cargo_lock: &Path) -> anyhow::Result<Self> {
+        let cargo_content = fs::read_to_string(cargo_lock).ok();
+        let cargo_hash = cargo_content
+            .as_ref()
+            .map(|content| hash_bytes(content.as_bytes()));
+
+        // use our own lock file if it is still up to date with cargo's
+        let existing = fs::read_to_string(path)
+            .ok()
+            .and_then(|content| toml::from_str::<Self>(&content).ok())
+            .filter(|lock| lock.version == LOCK_VERSION);
+        if let Some(existing) = existing
+            && (cargo_hash.is_none() || existing.cargo_lock == cargo_hash)
+        {
+            return Ok(existing)
+        }
+
+        // otherwise take every crates.io package from cargo's
+        let cargo: CargoLock = toml::from_str(&cargo_content.unwrap_or_default())
+            .with_context(|| format!("Failed to parse {cargo_lock:?}"))?;
+        let packages = cargo.package
+            .into_iter()
+            .filter(|package| package.source.as_deref() == Some(CRATES_IO))
+            .filter_map(|CargoLockPackage { name, version, checksum, .. }| {
+                Some(LockedPackage { name, version, checksum: checksum? })
+            })
+            .collect();
+        Ok(Self { version: LOCK_VERSION, cargo_lock: cargo_hash, packages })
+    }
+
+    /// Finds the locked checksum of a version, `None` if that version is not locked.
+    ///
+    /// # Parameters
+    /// * name: Name of the package.
+    /// * version: Version of the package.
+    pub fn checksum(&self, name: &str, version: &Version) -> Option<&str> {
+        self.packages
+            .iter()
+            .find(|package| package.name == name && package.version == *version)
+            .map(|package| package.checksum.as_str())
+    }
+
+    /// Checks if a locked version of a package can be used for a range.
+    ///
+    /// # Parameters
+    /// * name: Name of the package.
+    /// * range: Range the version has to be in.
+    pub fn has_match(&self, name: &str, range: &VersionReq) -> bool {
+        self.packages
+            .iter()
+            .any(|package| package.name == name && range.matches(&package.version))
+    }
+
+    /// Replaces the locked packages and saves the lock file if they changed.
+    ///
+    /// # Parameters
+    /// * path: Lock file of ingot.
+    /// * packages: Every package that was selected.
+    ///
+    /// # Errors
+    /// * The lock file cannot be written.
+    pub fn update(&mut self, path: &Path, packages: BTreeSet<LockedPackage>) -> anyhow::Result<()> {
+        self.packages = packages;
+        let content = toml::to_string(self).context("Failed to serialize the lock file")?;
+        if fs::read_to_string(path).is_ok_and(|existing| existing == content) { return Ok(()) }
+
+        // write to a temporary file then rename, so a crash never leaves half a lock file
+        let folder = path.parent().context("Lock file has no parent folder")?;
+        fs::create_dir_all(folder).with_context(|| format!("Failed to create {folder:?}"))?;
+        let temp = path.with_extension("lock.tmp");
+        fs::write(&temp, content)
+            .with_context(|| format!("Failed to write {temp:?}"))?;
+        fs::rename(&temp, path).with_context(|| format!("Failed to save {path:?}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// Creates an empty folder for a test.
+    fn test_folder(name: &str) -> anyhow::Result<PathBuf> {
+        let folder = std::env::temp_dir().join(format!("ingot-lock-{name}-{}", std::process::id()));
+        if folder.exists() { fs::remove_dir_all(&folder)?; }
+        fs::create_dir_all(&folder)?;
+        Ok(folder)
+    }
+
+    /// Writes a `Cargo.lock` with a local package and one version of `a`.
+    fn write_cargo_lock(path: &Path, version: &str) -> anyhow::Result<()> {
+        let content = format!(
+            "version = 4\n[[package]]\nname = \"root\"\nversion = \"0.1.0\"\n\
+            [[package]]\nname = \"a\"\nversion = \"{version}\"\n\
+            source = \"{CRATES_IO}\"\nchecksum = \"sum\"\n"
+        );
+        Ok(fs::write(path, content)?)
+    }
+
+    #[test]
+    fn starts_from_cargo_lock_until_it_changes() -> anyhow::Result<()> {
+        let folder = test_folder("seed")?;
+        let (path, cargo_lock) = (folder.join("target/ingot.lock"), folder.join("Cargo.lock"));
+        write_cargo_lock(&cargo_lock, "1.0.0")?;
+        let mut lock = LockFile::load(&path, &cargo_lock)?;
+        assert_eq!(lock.packages.len(), 1);
+        assert_eq!(lock.checksum("a", &Version::new(1, 0, 0)), Some("sum"));
+
+        // our own lock file is used while cargo's stays the same
+        let package = LockedPackage {
+            name: "b".to_string(),
+            version: Version::new(2, 0, 0),
+            checksum: "other".to_string()
+        };
+        lock.update(&path, BTreeSet::from([package]))?;
+        assert_eq!(LockFile::load(&path, &cargo_lock)?, lock);
+
+        // changing it starts over, deleting it does not
+        write_cargo_lock(&cargo_lock, "1.0.1")?;
+        let changed = LockFile::load(&path, &cargo_lock)?;
+        assert!(changed.checksum("a", &Version::new(1, 0, 1)).is_some());
+        fs::remove_file(&cargo_lock)?;
+        assert_eq!(LockFile::load(&path, &cargo_lock)?, lock);
+
+        fs::remove_dir_all(&folder)?;
+        Ok(())
+    }
+
+    #[test]
+    fn saves_a_new_seed_even_if_the_packages_match() -> anyhow::Result<()> {
+        let folder = test_folder("reseed")?;
+        let (path, cargo_lock) = (folder.join("ingot.lock"), folder.join("Cargo.lock"));
+        LockFile::load(&path, &cargo_lock)?.update(&path, BTreeSet::new())?;
+        write_cargo_lock(&cargo_lock, "1.0.0")?;
+
+        let mut lock = LockFile::load(&path, &cargo_lock)?;
+        let packages = lock.packages.clone();
+        lock.update(&path, packages)?;
+        assert!(fs::read_to_string(&path)?.contains("1.0.0"));
+
+        fs::remove_dir_all(&folder)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ignores_other_format_versions() -> anyhow::Result<()> {
+        let folder = test_folder("format")?;
+        let path = folder.join("ingot.lock");
+        fs::write(&path, "version = 99\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nchecksum = \"x\"")?;
+        let lock = LockFile::load(&path, &folder.join("Cargo.lock"))?;
+        assert_eq!(lock.version, LOCK_VERSION);
+        assert!(lock.packages.is_empty());
+
+        fs::remove_dir_all(&folder)?;
+        Ok(())
+    }
+}

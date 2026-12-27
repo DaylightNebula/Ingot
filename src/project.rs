@@ -4,7 +4,7 @@ use anyhow::Context;
 use getset::Getters;
 use nebfs::{LocalFileBackend, VirtualFile};
 
-use crate::{Config, DependencyKind, FeatureArgs, Package, PackageId, PackageSource, PackageType, PackageResolver};
+use crate::{Config, FeatureArgs, Package, PackageId, PackageSource, PackageType, PackageResolver, hash_bytes};
 
 #[derive(Debug, Getters)]
 pub struct Project {
@@ -57,10 +57,11 @@ impl Project {
         );
 
         // find the package root and the files that define how it is built
-        let root = LocalFileBackend::new()?.resolve_path(&root_folder);
+        let root = std::path::absolute(LocalFileBackend::new()?.resolve_path(&root_folder))?;
         let main_root = root.join("src/main.rs");
         let lib_root = root.join("src/lib.rs");
-        let build_script = root.join("build.rs");
+        let manifest = config.package().manifest();
+        let build_script = manifest.build_script(&root);
 
         // resolve lib root based on if main root or lib root exists
         // todo get package type from config for libs
@@ -71,24 +72,30 @@ impl Project {
 
         // build the package id
         let version = config.package().version().clone();
-        let id = PackageId::new(name.clone(), version, PackageSource::Local { path: root });
+        let id = PackageId::new(name.clone(), version, PackageSource::Local { path: root.clone() });
 
         // select the features and dependencies
         let metadata = config.to_crate_metadata()?;
         let requested = metadata.requested_features(features);
         let (features, deps) = resolver.select_dependencies(&metadata, &requested).await?;
 
+        // the source files are tracked while compiling, so only the manifest is hashed here
+        let content = tokio::fs::read(root.join("Cargo.toml")).await?;
+        let cargo_env = manifest.cargo_env(name, config.package().version(), &root);
         let package = Package::new(
             id,
             name.clone(),
-            *config.package().edition(),
+            name.replace('-', "_"),
+            manifest.edition,
             package_type,
+            root,
             root_path,
-            build_script.is_file().then_some(build_script),
-            None,
-            String::new(),
+            build_script,
+            manifest.links.clone(),
+            hash_bytes(&content),
             deps,
-            features.into_iter().collect()
+            features.into_iter().collect(),
+            cargo_env
         );
 
         Ok(Self::new(package))
@@ -101,6 +108,19 @@ impl Project {
     pub async fn resolve_project(&mut self, resolver: &mut PackageResolver) -> anyhow::Result<()> {
         while !self.is_fully_resolved() {
             self.resolve_step(resolver).await?;
+        }
+
+        // dependencies that are not renamed use the crate name of their package
+        let crate_names = self.packages
+            .iter()
+            .map(|(id, package)| (id.clone(), package.crate_name().clone()))
+            .collect::<HashMap<_, _>>();
+        for package in self.packages.values_mut().chain([&mut self.root]) {
+            for dependency in package.dependencies_mut() {
+                let is_renamed = dependency.name() != dependency.package().name();
+                let Some(crate_name) = crate_names.get(dependency.package()) else { continue };
+                if !is_renamed { dependency.set_crate_name(crate_name.clone()); }
+            }
         }
 
         Ok(())
@@ -132,7 +152,7 @@ impl Project {
 
     /// Lists every package the root package needs, each one after its own dependencies.
     ///
-    /// Leaves out the root package, and packages that are only used by build scripts.
+    /// Leaves out the root package.
     ///
     /// # Errors
     /// * A dependency is not resolved yet, see `resolve_project`.
@@ -151,8 +171,6 @@ impl Project {
         order: &mut Vec<&'a Package>
     ) -> anyhow::Result<()> {
         for dependency in package.dependencies() {
-            // todo build these too once build scripts are supported
-            if dependency.kind() == DependencyKind::Build { continue }
             if !visited.insert(dependency.package()) { continue }
 
             let package = self.packages

@@ -1,18 +1,35 @@
-use std::{collections::HashMap, env::consts, path::{Path, PathBuf}, str::FromStr};
+use std::{collections::BTreeMap, path::{Path, PathBuf}, str::FromStr};
 
 use anyhow::Context;
 use cargo_platform::{Cfg, Platform};
 use derive_more::Constructor;
 use getset::{CopyGetters, Getters};
-use tokio::{fs, process::Command};
+use serde::Serialize;
+use tokio::process::Command;
 
-use crate::{DebugInfo, DependencyKind, Edition, Lto, OptLevel, Package, PackageId, PackageType, PanicStrategy, Strip};
+use crate::{DebugInfo, Edition, Lto, OptLevel, Package, PackageType, PanicStrategy, Strip};
+
+/// A crate of a package that is compiled, either the package itself or its build script.
+///
+/// Fields:
+/// * crate_name: Name of the crate.
+/// * crate_type: Kind of file to compile.
+/// * path: Root source file.
+/// * is_root: Whether this is the package the user is building.
+#[derive(Debug, Clone, Copy)]
+pub struct CrateSource<'a> {
+    pub crate_name: &'a str,
+    pub crate_type: PackageType,
+    pub path: &'a Path,
+    pub is_root: bool
+}
 
 /// A representation of how we are telling rustc to build a package.  Includes
 /// all information the compiler may need to know like optimization info, debug
 /// settings, lto, and the panic strategy.
-#[derive(Constructor, Getters, CopyGetters, Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Constructor, Getters, CopyGetters, Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct CompilerSettings {
+    #[serde(skip)]
     #[getset(get = "pub")]
     prefix: String,
     #[getset(get_copy = "pub")]
@@ -48,96 +65,56 @@ impl CompilerSettings {
         }
     }
 
-    /// Creates `output_path` if needed and returns the path of the compiled file inside of it.
-    /// Diagnostics from rustc are printed directly to the terminal.  The names of libraries include
-    /// their version, so several versions of one can be saved to the same directory.
+    /// Creates the rustc command for a crate, without its dependencies and output file.
+    ///
+    /// Diagnostics are printed directly to the terminal.
     ///
     /// # Parameters
-    /// * package: Package to compile, provides the crate name, edition and crate type.
-    /// * target_path: Root source file of the crate, for example `src/main.rs`.
-    /// * output_path: Directory the compiled file is saved to.
-    /// * deps_path: Directory containing every compiled dependency, including indirect ones.
-    /// * libraries: Compiled file of every dependency, by package.
-    ///
-    /// # Errors
-    /// * A dependency of the package was not compiled yet.
-    /// * The output directory cannot be created.
-    /// * rustc cannot be started.
-    /// * rustc fails to compile the package.
-    pub async fn compile(
+    /// * target: The rustc to use.
+    /// * package: Package the crate belongs to.
+    /// * source: Crate to compile.
+    /// * metadata: Hash that makes the symbols of this crate unique.
+    pub fn command(
         &self,
+        target: &BuildTarget,
         package: &Package,
-        target_path: PathBuf,
-        output_path: PathBuf,
-        deps_path: &Path,
-        libraries: &HashMap<PackageId, PathBuf>
-    ) -> anyhow::Result<PathBuf> {
-        let crate_name = package.name().replace('-', "_");
+        source: &CrateSource,
+        metadata: &str
+    ) -> Command {
         let edition = match package.edition() {
             Edition::E2015 => "2015",
             Edition::E2018 => "2018",
             Edition::E2021 => "2021",
             Edition::E2024 => "2024"
         };
-
-        // translate the package type to a crate type and the file name it is saved as
-        let unique_name = format!("{crate_name}-{}", package.id().version());
-        let library_name = format!("{}{unique_name}{}", consts::DLL_PREFIX, consts::DLL_SUFFIX);
-        let (crate_type, file_name) = match package.package_type() {
-            PackageType::Bin => ("bin", format!("{}{}", package.name(), consts::EXE_SUFFIX)),
-            PackageType::Lib => ("lib", format!("lib{unique_name}.rlib")),
-            PackageType::Rlib => ("rlib", format!("lib{unique_name}.rlib")),
-            PackageType::ProcMacro => ("proc-macro", library_name),
-            PackageType::Cdylib => ("cdylib", library_name)
+        let crate_type = match source.crate_type {
+            PackageType::Bin => "bin",
+            PackageType::Lib => "lib",
+            PackageType::Rlib => "rlib",
+            PackageType::ProcMacro => "proc-macro",
+            PackageType::Cdylib => "cdylib"
         };
 
-        // make sure the output directory exists, rustc does not create it when using -o
-        fs::create_dir_all(&output_path)
-            .await
-            .with_context(|| format!("Failed to create output directory {output_path:?}"))?;
-        let output_file = output_path.join(file_name);
-
-        // enable the features of the package
-        let feature_args = package.features()
-            .iter()
-            .flat_map(|feature| ["--cfg".to_string(), format!("feature={feature:?}")]);
-
-        // link the direct dependencies, the ones of the build script are not used by the package
-        let mut extern_args = Vec::new();
-        for dependency in package.dependencies() {
-            if dependency.kind() == DependencyKind::Build { continue }
-            let library = libraries
-                .get(dependency.package())
-                .with_context(|| format!("Dependency {:?} is not compiled", dependency.name()))?;
-            let name = dependency.name().replace('-', "_");
-            extern_args.extend(["--extern".to_string(), format!("{name}={}", library.display())]);
-        }
-
-        // proc macros also need the proc_macro crate that is built into rustc
-        if package.package_type() == PackageType::ProcMacro {
-            extern_args.extend(["--extern".to_string(), "proc_macro".to_string()]);
-        }
-
-        // run rustc, its output is inherited so diagnostics reach the user
-        let status = Command::new("rustc")
-            .args(["--crate-name", &crate_name])
+        let mut command = Command::new(target.rustc());
+        command
+            .current_dir(package.root_dir())
+            .args(["--crate-name", source.crate_name])
             .args(["--crate-type", crate_type])
             .args(["--edition", edition])
             .args(self.codegen_args())
-            .args(feature_args)
-            .arg(format!("-Cmetadata={unique_name}"))
-            .arg("-L")
-            .arg(format!("dependency={}", deps_path.display()))
-            .args(extern_args)
-            .arg("-o")
-            .arg(&output_file)
-            .arg(&target_path)
-            .status()
-            .await
-            .context("Failed to start rustc, is it installed and on your PATH?")?;
-        anyhow::ensure!(status.success(), "Failed to compile {:?}, rustc {status}", package.name());
+            .arg(format!("-Cmetadata={metadata}"));
+        for feature in package.features() {
+            command.args(["--cfg", &format!("feature={feature:?}")]);
+        }
 
-        Ok(output_file)
+        // proc macros also need the proc_macro crate that is built into rustc
+        if source.crate_type == PackageType::ProcMacro { command.args(["--extern", "proc_macro"]); }
+
+        // hide the lints of dependencies, only the root package should report them
+        if !source.is_root { command.args(["--cap-lints", "allow"]); }
+
+        command.arg(source.path);
+        command
     }
 
     /// Translates these settings into rustc codegen arguments.
@@ -183,10 +160,20 @@ impl CompilerSettings {
     }
 }
 
-/// The target that is being built for.
+/// The rustc that is used and the target it builds for.
+///
+/// Fields:
+/// * triple: Name of the target.
+/// * cfgs: Every cfg that is set for the target.
+/// * raw_cfgs: The same cfgs as rustc prints them.
+/// * version: Full output of `rustc -vV`.
+/// * sysroot: Folder of the toolchain.
 pub struct BuildTarget {
     triple: String,
-    cfgs: Vec<Cfg>
+    cfgs: Vec<Cfg>,
+    raw_cfgs: String,
+    version: String,
+    sysroot: PathBuf
 }
 
 impl BuildTarget {
@@ -196,20 +183,58 @@ impl BuildTarget {
     /// * rustc cannot be started or fails.
     /// * The output of rustc cannot be parsed.
     pub async fn host() -> anyhow::Result<Self> {
-        let triple = run_rustc(&["-vV"])
-            .await?
+        let version = run_rustc(&["-vV"]).await?;
+        let triple = version
             .lines()
             .find_map(|line| line.strip_prefix("host: "))
             .context("rustc did not report a host target")?
             .to_string();
-        let cfgs = run_rustc(&["--print", "cfg"])
-            .await?
+        let raw_cfgs = run_rustc(&["--print", "cfg"]).await?;
+        let cfgs = raw_cfgs
             .lines()
             .map(Cfg::from_str)
             .collect::<Result<_, _>>()
             .context("Failed to parse the cfgs of rustc")?;
+        let sysroot = run_rustc(&["--print", "sysroot"]).await?;
 
-        Ok(Self { triple, cfgs })
+        Ok(Self { triple, cfgs, raw_cfgs, version, sysroot: sysroot.trim_end().into() })
+    }
+
+    /// Gets the full output of `rustc -vV`.
+    pub fn version(&self) -> &str { &self.version }
+
+    /// Gets the real rustc.  The one on the `PATH` can be rustup, which picks another toolchain if
+    /// the folder of a package contains a `rust-toolchain.toml`.
+    pub fn rustc(&self) -> PathBuf { self.sysroot.join("bin/rustc") }
+
+    /// Gets the cargo of the same toolchain, some build scripts run it.
+    pub fn cargo(&self) -> PathBuf { self.sysroot.join("bin/cargo") }
+
+    /// Gets the variables that describe the toolchain and target to build scripts.
+    pub fn script_env(&self) -> BTreeMap<String, String> {
+        // cfgs with several values are joined with commas
+        let mut cfgs = BTreeMap::<String, Vec<&str>>::new();
+        for cfg in self.raw_cfgs.lines() {
+            let (name, value) = cfg.split_once('=').unwrap_or((cfg, ""));
+            cfgs.entry(format!("CARGO_CFG_{}", name.to_uppercase()))
+                .or_default()
+                .push(value.trim_matches('"'));
+        }
+        let mut env = cfgs
+            .into_iter()
+            .map(|(name, values)| {
+                let values = values.into_iter().filter(|value| !value.is_empty());
+                (name, values.collect::<Vec<_>>().join(","))
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        env.extend([
+            ("TARGET".to_string(), self.triple.clone()),
+            ("HOST".to_string(), self.triple.clone()),
+            ("RUSTC".to_string(), self.rustc().display().to_string()),
+            ("RUSTDOC".to_string(), self.sysroot.join("bin/rustdoc").display().to_string())
+        ]);
+        env
     }
 
     /// Checks if a dependency limited to `platform` is used, `None` is used everywhere.

@@ -1,16 +1,27 @@
-use std::collections::HashMap;
+use std::ffi::OsString;
 
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use nebfs::{File, LocalFileBackend, PathElement, VirtualFile};
 
+pub mod build_script;
+pub mod build_unit;
+pub mod builder;
 pub mod compiler;
 pub mod config;
+pub mod layout;
+pub mod lock;
 pub mod package;
 pub mod project;
 pub mod resolver;
 
+pub use build_script::*;
+pub use build_unit::*;
+pub use builder::*;
 pub use compiler::*;
 pub use config::*;
+pub use layout::*;
+pub use lock::*;
 pub use package::*;
 pub use project::*;
 pub use resolver::*;
@@ -49,10 +60,20 @@ pub struct FeatureArgs {
     no_default_features: bool
 }
 
+/// What to do with the package.
+///
+/// Variants:
+/// * Build: Compile the package.
+/// * Run: Compile the package and start it, `args` are passed to the program.
+/// * Test: Run the tests of the package.
+/// * Check: Look for errors in the package without creating its final file.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     Build,
-    Run,
+    Run {
+        #[arg(last = true)]
+        args: Vec<OsString>
+    },
     Test,
     Check
 }
@@ -72,49 +93,50 @@ async fn main() -> anyhow::Result<()> {
     let mut local_dep_store = root.clone();
     local_dep_store.append(PathElement::Path("target".into())); // todo move me to central folder w/ override
 
-    // setup resolver
-    let mut resolver = PackageResolver::new(local_dep_store);
+    // choose the output folders and load the locked versions
+    let backend = LocalFileBackend::new()?;
+    let settings = CompilerSettings::dev();
+    let layout = Layout::new(&std::path::absolute(backend.resolve_path(&local_dep_store))?, settings.prefix());
+    let cargo_lock = backend.resolve_path(&root).join("Cargo.lock");
+    let lock = LockFile::load(layout.lock_file(), &cargo_lock)?;
 
-    // resolve the root package and target from our config
-    let target = find_target(&root).await?;
+    // setup resolver
+    let mut resolver = PackageResolver::new(local_dep_store, lock);
+
+    // resolve the root package from our config
     let mut project = Project::from_config(&config, &root, &args.features, &mut resolver).await?;
+    resolver.save_lock(layout.lock_file())?;
+    if let Command::Run { .. } = args.command {
+        anyhow::ensure!(
+            project.root().package_type() == PackageType::Bin,
+            "Cannot run package {:?}, it is a library without a src/main.rs",
+            project.root().name()
+        );
+    }
     project.resolve_project(&mut resolver).await?;
 
     // dispatch command
     match args.command {
         Command::Build => {
-            let backend = LocalFileBackend::new()?;
-            let settings = CompilerSettings::dev();
-
-            // get target path
-            let target = backend.resolve_path(&target);
-
-            // get output path
-            let mut output = root.clone();
-            output.append(PathElement::Path("target".into()));
-            output.append(PathElement::Path(settings.prefix().into()));
-            let output = backend.resolve_path(&output);
-
-            // compile every dependency
-            let deps_path = output.join("deps");
-            let mut libraries = HashMap::new();
-            let order = project.build_order()?;
-            let total = order.len() + 1;
-            for (i, package) in order.into_iter().enumerate() {
-                eprintln!("Compiling [{}/{total}] {}", i + 1, package.name());
-                let source = package.local_path().clone();
-                let library = settings
-                    .compile(package, source, deps_path.clone(), &deps_path, &libraries)
-                    .await?;
-                libraries.insert(package.id().clone(), library);
-            }
-
-            // compile the root package
-            eprintln!("Compiling [{total}/{total}] {}", project.root().name());
-            let final_file = settings
-                .compile(project.root(), target, output, &deps_path, &libraries)
+            let target = BuildTarget::host().await?;
+            let built = Builder::new(settings, target, layout)
+                .build(&project)
                 .await?;
-            println!("Build complete and saved to {:?}", final_file);
+            println!("Build complete and saved to {:?}", built.file);
+        },
+        Command::Run { args } => {
+            let mut builder = Builder::new(settings, BuildTarget::host().await?, layout);
+            let built = builder.build(&project).await?;
+            let mut program = builder.program(project.root(), &built)?;
+            program.args(args);
+            eprintln!("Running {:?}", built.file);
+            start(program)?;
+        },
+        Command::Check => {
+            Builder::new(settings, BuildTarget::host().await?, layout)
+                .check(&project)
+                .await?;
+            println!("Check complete");
         },
         x => println!("TODO command \"{x:?}\"")
     }
@@ -122,13 +144,21 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn find_target(root: &VirtualFile) -> anyhow::Result<VirtualFile> {
-    let mut main = root.clone();
-    main.extend([PathElement::Path("src".into()), PathElement::Path("main.rs".into())].into_iter());
-    let mut lib = root.clone();
-    lib.extend([PathElement::Path("src".into()), PathElement::Path("lib.rs".into())].into_iter());
+/// Replaces ingot with a program, so its exit code and any signal reach the caller unchanged.
+#[cfg(unix)]
+fn start(mut program: std::process::Command) -> anyhow::Result<()> {
+    use std::os::unix::process::CommandExt;
 
-    if main.metadata().await.is_ok() { return Ok(main) }
-    else if lib.metadata().await.is_ok() { return Ok(lib) }
-    else { anyhow::bail!("Failed to find target src/main or src/lib") }
+    // only returns if the program could not be started
+    let error = program.exec();
+    Err(error).with_context(|| format!("Failed to start {:?}", program.get_program()))
+}
+
+/// Runs a program and exits with its exit code.
+#[cfg(not(unix))]
+fn start(mut program: std::process::Command) -> anyhow::Result<()> {
+    let status = program
+        .status()
+        .with_context(|| format!("Failed to start {:?}", program.get_program()))?;
+    std::process::exit(status.code().unwrap_or(1))
 }

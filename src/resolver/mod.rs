@@ -1,12 +1,12 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::Path};
 
 use nebfs::VirtualFile;
 
-use crate::{Dependency, Package, PackageId, PackageSource};
+use crate::{Dependency, LockFile, Package, PackageId, PackageSource};
 
 mod cargo;
 
-pub use cargo::{CargoResolver, CrateDependency, CrateMetadata};
+pub use cargo::{CargoResolver, CrateDependency, CrateMetadata, ManifestPackage, StringOrBool};
 
 /// Finds packages by passing them to the resolver of their source.
 ///
@@ -21,9 +21,10 @@ impl PackageResolver {
     ///
     /// # Parameters
     /// * local_dep_store: Folder that dependencies are saved to.
-    pub fn new(local_dep_store: VirtualFile) -> Self {
+    /// * lock: Versions to prefer.
+    pub fn new(local_dep_store: VirtualFile, lock: LockFile) -> Self {
         Self {
-            cargo: CargoResolver::new(reqwest::Client::new(), local_dep_store)
+            cargo: CargoResolver::new(reqwest::Client::new(), local_dep_store, lock)
         }
     }
 
@@ -42,6 +43,15 @@ impl PackageResolver {
     ) -> anyhow::Result<(BTreeSet<String>, Vec<Dependency>)> {
         self.cargo.select_crates(root, requested).await
     }
+
+    /// Saves the selected versions to the lock file, if they changed.
+    ///
+    /// # Parameters
+    /// * path: Lock file to write.
+    ///
+    /// # Errors
+    /// * The lock file cannot be written.
+    pub fn save_lock(&mut self, path: &Path) -> anyhow::Result<()> { self.cargo.save_lock(path) }
 
     /// Counts every package selected by `select_dependencies`, without the root package.
     pub fn package_count(&self) -> usize { self.cargo.selected_count() }

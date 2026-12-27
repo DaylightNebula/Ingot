@@ -4,7 +4,7 @@ use getset::Getters;
 use semver::VersionReq;
 use serde::{Serialize, Deserialize};
 
-use crate::{CrateDependency, CrateMetadata, Edition, PackageSource};
+use crate::{CrateDependency, CrateMetadata, ManifestPackage, PackageSource};
 
 /// The config of the package that is being built, read from its manifest.
 ///
@@ -77,7 +77,7 @@ impl Config {
             features: self.features.clone(),
             features2: HashMap::new(),
             yanked: false,
-            links: None
+            links: self.package.manifest.links.clone()
         })
     }
 }
@@ -98,6 +98,12 @@ pub struct TargetConfig {
     dev_dependencies: HashMap<String, DependencyConfig>
 }
 
+/// The `[package]` section of the package that is being built.
+///
+/// Fields:
+/// * name: Name of the package.
+/// * version: Version of the package.
+/// * manifest: Everything else, shared with published packages.
 #[derive(Debug, Serialize, Deserialize, Getters)]
 pub struct PackageConfig {
     #[getset(get = "pub")]
@@ -105,7 +111,8 @@ pub struct PackageConfig {
     #[getset(get = "pub")]
     version: semver::Version,
     #[getset(get = "pub")]
-    edition: Edition
+    #[serde(flatten)]
+    manifest: ManifestPackage
 }
 
 #[derive(Debug, Serialize, Deserialize, Getters)]

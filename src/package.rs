@@ -1,10 +1,8 @@
-use std::{path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf};
 
 use derive_more::Constructor;
-use getset::{CopyGetters, Getters};
+use getset::{CopyGetters, Getters, MutGetters, Setters};
 use serde::{Deserialize, Serialize};
-
-use crate::CompilerSettings;
 
 /// The internal representation of a package we need to build including what the package is,
 /// how to build it, its content hash, its links and finally dependencies.
@@ -12,24 +10,31 @@ use crate::CompilerSettings;
 /// Fields:
 /// * id: Name, version and source of the package.
 /// * name: Name of the package.
+/// * crate_name: Name of the compiled crate, usually the package name with underscores.
 /// * edition: Rust edition the package is written in.
 /// * package_type: Kind of crate the package is compiled to.
+/// * root_dir: Folder of the package.
 /// * local_path: Root source file of the package.
 /// * build_script: Build script to run before compiling, if there is one.
 /// * links: Native library the package links to.
 /// * content_hash: Hash of the package's content.
 /// * dependencies: Packages this package needs.
 /// * features: Every enabled feature of the package.
-#[derive(Constructor, Getters, CopyGetters, Debug, Clone, PartialEq, Eq, Hash)]
+/// * cargo_env: `CARGO_PKG_*` variables that describe the package.
+#[derive(Constructor, Getters, CopyGetters, MutGetters, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Package {
     #[getset(get = "pub")]
     id: PackageId,
     #[getset(get = "pub")]
     name: String,
+    #[getset(get = "pub")]
+    crate_name: String,
     #[getset(get_copy = "pub")]
     edition: Edition,
     #[getset(get_copy = "pub")]
     package_type: PackageType,
+    #[getset(get = "pub")]
+    root_dir: PathBuf,
     #[getset(get = "pub")]
     local_path: PathBuf,
     #[getset(get = "pub")]
@@ -38,10 +43,12 @@ pub struct Package {
     links: Option<String>,
     #[getset(get = "pub")]
     content_hash: String,
-    #[getset(get = "pub")]
+    #[getset(get = "pub", get_mut = "pub")]
     dependencies: Vec<Dependency>,
     #[getset(get = "pub")]
-    features: Vec<String>
+    features: Vec<String>,
+    #[getset(get = "pub")]
+    cargo_env: BTreeMap<String, String>
 }
 
 /// The identifier of a package containg its basic information including
@@ -62,36 +69,22 @@ pub struct PackageId {
 ///
 /// Fields:
 /// * name: Name used in code, differs from the name of the package if it was renamed.
+/// * crate_name: Name of the crate in code, set once the package is loaded.
 /// * package: Package that is depended on.
 /// * features: Features this dependency asks for.
 /// * kind: Whether the package, its build script or its tests need the dependency.
-#[derive(Constructor, Getters, CopyGetters, Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Constructor, Getters, CopyGetters, Setters, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Dependency {
     #[getset(get = "pub")]
     name: String,
+    #[getset(get = "pub", set = "pub")]
+    crate_name: String,
     #[getset(get = "pub")]
     package: PackageId,
     #[getset(get = "pub")]
     features: Vec<String>,
     #[getset(get_copy = "pub")]
     kind: DependencyKind
-}
-
-/// The actual build unit when building or looking up a build fragment.  Includes
-/// the packages ID, feature set, target architecture (i.e. x86_64-pc-windows-gnu),
-/// rustc version, compiler settings, and hash.
-#[derive(Constructor, Getters, CopyGetters, Debug, Clone, PartialEq, Eq, Hash)]
-pub struct BuildUnit {
-    #[getset(get = "pub")]
-    package: PackageId,
-    #[getset(get = "pub")]
-    features: Vec<String>,
-    #[getset(get = "pub")]
-    target_architecture: String,
-    #[getset(get = "pub")]
-    rustc_version: String,
-    #[getset(get = "pub")]
-    compiler_settings: CompilerSettings,
 }
 
 /// Answers the question: where am I getting the source to build this package?
@@ -120,7 +113,7 @@ pub enum DependencyKind {
 /// What kind of package is this?  Options: a normal library, a rlib,
 /// a proc macro or a cdylib.  Executable packages are the root and
 /// do not need to worry about this kind of package resolution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum PackageType {
     Bin,
     Lib,
@@ -144,7 +137,7 @@ pub enum Edition {
 }
 
 /// What rustc optimization level are we using for this package?
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum OptLevel {
     L0, L1,
     L2, L3,
@@ -153,7 +146,7 @@ pub enum OptLevel {
 
 /// How much debug information do we need?  None, line tables, or
 /// full debug information.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum DebugInfo {
     None,
     LineTables,
@@ -161,14 +154,14 @@ pub enum DebugInfo {
 }
 
 /// Should a panic abort or unwind?
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum PanicStrategy {
     Unwind,
     Abort
 }
 
 /// What LTO optimizations should be used?  None, thin or flat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum Lto {
     None,
     Thin,
@@ -177,7 +170,7 @@ pub enum Lto {
 
 /// What needs to be stripped from the final build?  None,
 /// symbols or just debug information.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum Strip {
     None,
     DebugInfo,
