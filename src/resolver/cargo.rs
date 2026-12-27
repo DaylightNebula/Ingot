@@ -204,6 +204,9 @@ impl CargoResolver {
         }
     }
 
+    /// Counts the crates selected by `select_crates`.
+    pub fn selected_count(&self) -> usize { self.selected.len() }
+
     /// Resolves a crates.io package into the internal `Package` representation.
     ///
     /// Downloads and unpacks the source of the crate into the local dependency store.  Its features and

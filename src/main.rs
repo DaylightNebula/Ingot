@@ -98,7 +98,10 @@ async fn main() -> anyhow::Result<()> {
             // compile every dependency
             let deps_path = output.join("deps");
             let mut libraries = HashMap::new();
-            for package in project.build_order()? {
+            let order = project.build_order()?;
+            let total = order.len() + 1;
+            for (i, package) in order.into_iter().enumerate() {
+                eprintln!("Compiling [{}/{total}] {}", i + 1, package.name());
                 let source = package.local_path().clone();
                 let library = settings
                     .compile(package, source, deps_path.clone(), &deps_path, &libraries)
@@ -107,6 +110,7 @@ async fn main() -> anyhow::Result<()> {
             }
 
             // compile the root package
+            eprintln!("Compiling [{total}/{total}] {}", project.root().name());
             let final_file = settings
                 .compile(project.root(), target, output, &deps_path, &libraries)
                 .await?;

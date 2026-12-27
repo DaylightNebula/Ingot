@@ -43,6 +43,9 @@ impl PackageResolver {
         self.cargo.select_crates(root, requested).await
     }
 
+    /// Counts every package selected by `select_dependencies`, without the root package.
+    pub fn package_count(&self) -> usize { self.cargo.selected_count() }
+
     /// Loads a package into the local dependency store.
     ///
     /// # Parameters

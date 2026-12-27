@@ -113,6 +113,9 @@ impl Project {
         for resolve in to_resolve.into_iter() {
             if self.packages().contains_key(&resolve) { continue }
 
+            // load the package, everything in `packages` is already done
+            let current = self.packages.len() + 1;
+            eprintln!("Fetching [{current}/{}] {}", resolver.package_count(), resolve.name());
             let package = resolver.resolve(&resolve).await?;
 
             // queue the dependencies of this package for the next step
