@@ -1,4 +1,6 @@
-use clap::{Parser, Subcommand};
+use std::collections::HashMap;
+
+use clap::{Args, Parser, Subcommand};
 use nebfs::{File, LocalFileBackend, PathElement, VirtualFile};
 
 pub mod compiler;
@@ -13,13 +15,38 @@ pub use package::*;
 pub use project::*;
 pub use resolver::*;
 
+/// Arguments of the ingot command line.
+///
+/// Fields:
+/// * manifest_path: Manifest of the package to build.
+/// * features: Features of the package to enable.
+/// * command: What to do with the package.
 #[derive(Debug, Parser)]
-#[command(name = "ingot", version, about)]
+#[command(name = "ingot", version, about, long_about = None)]
 pub struct Cli {
     #[arg(long, short, global = true, default_value = "Cargo.toml")]
     manifest_path: String,
+    #[command(flatten)]
+    features: FeatureArgs,
     #[command(subcommand)]
     command: Command
+}
+
+/// Selects the features of the root package.
+///
+/// Fields:
+/// * features: Features to enable, separated by commas.
+/// * all_features: Whether to enable every feature.
+/// * no_default_features: Whether to leave out the default features.
+#[derive(Debug, Default, Args)]
+#[command(about = None, long_about = None)]
+pub struct FeatureArgs {
+    #[arg(long, short = 'F', global = true, value_delimiter = ',')]
+    features: Vec<String>,
+    #[arg(long, global = true)]
+    all_features: bool,
+    #[arg(long, global = true)]
+    no_default_features: bool
 }
 
 #[derive(Debug, Subcommand)]
@@ -50,7 +77,7 @@ async fn main() -> anyhow::Result<()> {
 
     // resolve the root package and target from our config
     let target = find_target(&root).await?;
-    let mut project = Project::from_config(&config, &root)?;
+    let mut project = Project::from_config(&config, &root, &args.features, &mut resolver).await?;
     project.resolve_project(&mut resolver).await?;
 
     // dispatch command
@@ -68,7 +95,21 @@ async fn main() -> anyhow::Result<()> {
             output.append(PathElement::Path(settings.prefix().into()));
             let output = backend.resolve_path(&output);
 
-            let final_file = settings.compile(project.root(), target, output).await?;
+            // compile every dependency
+            let deps_path = output.join("deps");
+            let mut libraries = HashMap::new();
+            for package in project.build_order()? {
+                let source = package.local_path().clone();
+                let library = settings
+                    .compile(package, source, deps_path.clone(), &deps_path, &libraries)
+                    .await?;
+                libraries.insert(package.id().clone(), library);
+            }
+
+            // compile the root package
+            let final_file = settings
+                .compile(project.root(), target, output, &deps_path, &libraries)
+                .await?;
             println!("Build complete and saved to {:?}", final_file);
         },
         x => println!("TODO command \"{x:?}\"")

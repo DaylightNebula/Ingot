@@ -8,6 +8,18 @@ use crate::CompilerSettings;
 
 /// The internal representation of a package we need to build including what the package is,
 /// how to build it, its content hash, its links and finally dependencies.
+///
+/// Fields:
+/// * id: Name, version and source of the package.
+/// * name: Name of the package.
+/// * edition: Rust edition the package is written in.
+/// * package_type: Kind of crate the package is compiled to.
+/// * local_path: Root source file of the package.
+/// * build_script: Build script to run before compiling, if there is one.
+/// * links: Native library the package links to.
+/// * content_hash: Hash of the package's content.
+/// * dependencies: Packages this package needs.
+/// * features: Every enabled feature of the package.
 #[derive(Constructor, Getters, CopyGetters, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Package {
     #[getset(get = "pub")]
@@ -27,7 +39,9 @@ pub struct Package {
     #[getset(get = "pub")]
     content_hash: String,
     #[getset(get = "pub")]
-    dependencies: Vec<Dependency>
+    dependencies: Vec<Dependency>,
+    #[getset(get = "pub")]
+    features: Vec<String>
 }
 
 /// The identifier of a package containg its basic information including
@@ -45,8 +59,16 @@ pub struct PackageId {
 
 /// A dependency of a package including its ID, the external name of the package
 /// and what kind of dependency it is.
+///
+/// Fields:
+/// * name: Name used in code, differs from the name of the package if it was renamed.
+/// * package: Package that is depended on.
+/// * features: Features this dependency asks for.
+/// * kind: Whether the package, its build script or its tests need the dependency.
 #[derive(Constructor, Getters, CopyGetters, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Dependency {
+    #[getset(get = "pub")]
+    name: String,
     #[getset(get = "pub")]
     package: PackageId,
     #[getset(get = "pub")]
@@ -74,8 +96,15 @@ pub struct BuildUnit {
 
 /// Answers the question: where am I getting the source to build this package?
 /// These packages can come from the local system, cargo, git or a remote url.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// Variants:
+/// * Cargo: Published on crates.io, the default.
+/// * Local: Folder on this machine.
+/// * Remote: Url of a custom repository.
+/// * Git: Commit of a git repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum PackageSource {
+    #[default]
     Cargo,
     Local { path: PathBuf },
     Remote { url: String },
@@ -101,7 +130,7 @@ pub enum PackageType {
 }
 
 /// What edition of rust are we using for this package?
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Edition {
     #[serde(rename = "2015")]
     E2015,
@@ -109,6 +138,7 @@ pub enum Edition {
     E2018,
     #[serde(rename = "2021")]
     E2021,
+    #[default]
     #[serde(rename = "2024")]
     E2024
 }

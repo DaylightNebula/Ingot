@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
+use anyhow::Context;
 use getset::Getters;
 use nebfs::{LocalFileBackend, VirtualFile};
 
-use crate::{Config, Dependency, DependencyConfig, DependencyKind, Package, PackageId, PackageSource, PackageType, PackageResolver};
+use crate::{Config, DependencyKind, FeatureArgs, Package, PackageId, PackageSource, PackageType, PackageResolver};
 
 #[derive(Debug, Getters)]
 pub struct Project {
@@ -29,7 +30,24 @@ impl Project {
         }
     }
 
-    pub fn from_config(config: &Config, root_folder: &VirtualFile) -> anyhow::Result<Project> {
+    /// Creates a project from its config and selects the version and features of every crate it uses.
+    ///
+    /// # Parameters
+    /// * config: Parsed config of the root package.
+    /// * root_folder: Folder of the root package.
+    /// * features: Features of the root package to enable.
+    /// * resolver: Selects the crates, needed again to resolve the project.
+    ///
+    /// # Errors
+    /// * `root_folder` is not local, or has neither a `src/main.rs` nor a `src/lib.rs`.
+    /// * A dependency uses a custom repository, these are not supported yet.
+    /// * No set of crate versions and features satisfies the dependencies.
+    pub async fn from_config(
+        config: &Config,
+        root_folder: &VirtualFile,
+        features: &FeatureArgs,
+        resolver: &mut PackageResolver
+    ) -> anyhow::Result<Project> {
         let name = config.package().name();
 
         // reject anything we cannot resolve yet
@@ -55,11 +73,10 @@ impl Project {
         let version = config.package().version().clone();
         let id = PackageId::new(name.clone(), version, PackageSource::Local { path: root });
 
-        // convert all dependencies
-        let deps = config.dependencies()
-            .into_iter()
-            .map(|(name, dep)| Self::extract_dependency(name, dep))
-            .collect();
+        // select the features and dependencies
+        let metadata = config.to_crate_metadata()?;
+        let requested = metadata.requested_features(features);
+        let (features, deps) = resolver.select_dependencies(&metadata, &requested).await?;
 
         let package = Package::new(
             id,
@@ -70,7 +87,8 @@ impl Project {
             build_script.is_file().then_some(build_script),
             None,
             String::new(),
-            deps
+            deps,
+            features.into_iter().collect()
         );
 
         Ok(Self::new(package))
@@ -78,48 +96,6 @@ impl Project {
 
     pub fn is_fully_resolved(&self) -> bool {
         self.unresolved.is_empty()
-    }
-
-    pub fn extract_dependency(
-        name: impl Into<String>,
-        config: &DependencyConfig
-    ) -> Dependency {
-        let (source, version, features) = match config {
-            DependencyConfig::Remote { version, repository, features } => {
-                let source =
-                    if let Some(_repo) = repository {
-                        todo!("Non-cargo repos not supported yet")
-                    } else { PackageSource::Cargo };
-
-                (source, version.clone(), features.clone())
-            },
-            DependencyConfig::VersionOnly(version) =>
-                (PackageSource::Cargo, version.clone(), vec![]),
-            DependencyConfig::Git { url, commit, branch, features } =>
-                (
-                    PackageSource::Git {
-                        url: url.clone(),
-                        commit: commit.clone(),
-                        branch: branch.clone()
-                    },
-                    semver::Version::new(0, 0, 0),
-                    features.clone()
-                ),
-            DependencyConfig::Local { path, features } =>
-                (
-                    PackageSource::Local { path: path.clone() },
-                    semver::Version::new(0, 0, 0),
-                    features.clone()
-                )
-        };
-
-        let package = PackageId::new(
-            name.into(),
-            version,
-            source
-        );
-
-        Dependency::new(package, features, DependencyKind::Normal)
     }
 
     pub async fn resolve_project(&mut self, resolver: &mut PackageResolver) -> anyhow::Result<()> {
@@ -151,5 +127,38 @@ impl Project {
         Ok(())
     }
 
+    /// Lists every package the root package needs, each one after its own dependencies.
+    ///
+    /// Leaves out the root package, and packages that are only used by build scripts.
+    ///
+    /// # Errors
+    /// * A dependency is not resolved yet, see `resolve_project`.
+    pub fn build_order(&self) -> anyhow::Result<Vec<&Package>> {
+        let mut visited = HashSet::new();
+        let mut order = Vec::new();
+        self.add_dependencies(&self.root, &mut visited, &mut order)?;
+        Ok(order)
+    }
 
+    /// Adds the dependencies of a package to the build order, starting with the deepest ones.
+    fn add_dependencies<'a>(
+        &'a self,
+        package: &'a Package,
+        visited: &mut HashSet<&'a PackageId>,
+        order: &mut Vec<&'a Package>
+    ) -> anyhow::Result<()> {
+        for dependency in package.dependencies() {
+            // todo build these too once build scripts are supported
+            if dependency.kind() == DependencyKind::Build { continue }
+            if !visited.insert(dependency.package()) { continue }
+
+            let package = self.packages
+                .get(dependency.package())
+                .with_context(|| format!("Dependency {:?} is not resolved", dependency.name()))?;
+            self.add_dependencies(package, visited, order)?;
+            order.push(package);
+        }
+
+        Ok(())
+    }
 }

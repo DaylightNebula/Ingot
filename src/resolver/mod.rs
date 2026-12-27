@@ -1,30 +1,62 @@
+use std::collections::BTreeSet;
+
 use nebfs::VirtualFile;
 
-use crate::{Package, PackageId, PackageSource};
+use crate::{Dependency, Package, PackageId, PackageSource};
 
 mod cargo;
 
+pub use cargo::{CargoResolver, CrateDependency, CrateMetadata};
+
+/// Finds packages by passing them to the resolver of their source.
+///
+/// Fields:
+/// * cargo: Resolves packages from crates.io.
 pub struct PackageResolver {
-    http_client: reqwest::Client,
-    local_dep_store: VirtualFile
+    cargo: CargoResolver
 }
 
 impl PackageResolver {
+    /// Creates a resolver for every supported source.
+    ///
+    /// # Parameters
+    /// * local_dep_store: Folder that dependencies are saved to.
     pub fn new(local_dep_store: VirtualFile) -> Self {
         Self {
-            http_client: reqwest::Client::new(),
-            local_dep_store
+            cargo: CargoResolver::new(reqwest::Client::new(), local_dep_store)
         }
     }
 
+    /// Selects the features and dependencies of the root package and of everything it needs.
+    ///
+    /// # Parameters
+    /// * root: Metadata of the root package.
+    /// * requested: Features of the root package to enable.
+    ///
+    /// # Errors
+    /// * No working set of versions and features was found, see `CargoResolver::select_crates`.
+    pub async fn select_dependencies(
+        &mut self,
+        root: &CrateMetadata,
+        requested: &BTreeSet<String>
+    ) -> anyhow::Result<(BTreeSet<String>, Vec<Dependency>)> {
+        self.cargo.select_crates(root, requested).await
+    }
+
+    /// Loads a package into the local dependency store.
+    ///
+    /// # Parameters
+    /// * package_id: Package to load, must already be selected.
+    ///
+    /// # Errors
+    /// * The package cannot be loaded from its source.
+    ///
+    /// # Panics
+    /// * The source of the package is not supported yet.
     pub async fn resolve(&mut self, package_id: &PackageId) -> anyhow::Result<Package> {
         match package_id.source() {
-            PackageSource::Cargo =>
-                cargo::resolve_cargo(
-                    self,
-                    &package_id
-                ),
+            PackageSource::Cargo => self.cargo.resolve(package_id).await,
             x => todo!("No resolution method for source {x:?}")
-        }.await
+        }
     }
 }
