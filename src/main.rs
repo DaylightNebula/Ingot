@@ -1,8 +1,8 @@
-use std::ffi::OsString;
+use std::{ffi::OsString, path::Path};
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
-use nebfs::{File, LocalFileBackend, PathElement, VirtualFile};
+use nebfs::{File, PathElement, VirtualFile};
 
 pub mod build_script;
 pub mod build_unit;
@@ -14,6 +14,7 @@ pub mod lock;
 pub mod package;
 pub mod project;
 pub mod resolver;
+pub mod workspace;
 
 pub use build_script::*;
 pub use build_unit::*;
@@ -25,25 +26,43 @@ pub use lock::*;
 pub use package::*;
 pub use project::*;
 pub use resolver::*;
+pub use workspace::*;
 
 /// Arguments of the ingot command line.
 ///
 /// Fields:
-/// * manifest_path: Manifest of the package to build.
-/// * features: Features of the package to enable.
-/// * command: What to do with the package.
+/// * manifest_path: Manifest of the package or workspace to build.
+/// * packages: Members of the workspace to use.
+/// * features: Features of these packages to enable.
+/// * command: What to do with the packages.
 #[derive(Debug, Parser)]
 #[command(name = "ingot", version, about, long_about = None)]
 pub struct Cli {
     #[arg(long, short, global = true, default_value = "Cargo.toml")]
     manifest_path: String,
     #[command(flatten)]
+    packages: PackageArgs,
+    #[command(flatten)]
     features: FeatureArgs,
     #[command(subcommand)]
     command: Command
 }
 
-/// Selects the features of the root package.
+/// Selects members of the workspace.
+///
+/// Fields:
+/// * package: Packages to use, as `name`, `name@version` or a pattern like `name*`.
+/// * workspace: Whether to use every member.
+#[derive(Debug, Default, Args)]
+#[command(about = None, long_about = None)]
+pub struct PackageArgs {
+    #[arg(long, short, global = true, value_name = "PACKAGE")]
+    package: Vec<String>,
+    #[arg(long, global = true)]
+    workspace: bool
+}
+
+/// Selects the features of the chosen packages.
 ///
 /// Fields:
 /// * features: Features to enable, separated by commas.
@@ -60,13 +79,13 @@ pub struct FeatureArgs {
     no_default_features: bool
 }
 
-/// What to do with the package.
+/// What to do with the packages.
 ///
 /// Variants:
-/// * Build: Compile the package.
-/// * Run: Compile the package and start it, `args` are passed to the program.
-/// * Test: Run the tests of the package.
-/// * Check: Look for errors in the package without creating its final file.
+/// * Build: Compile the packages.
+/// * Run: Compile the only program and start it, `args` are passed to the program.
+/// * Test: Run the tests of the packages.
+/// * Check: Look for errors in the packages without creating their final files.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     Build,
@@ -82,37 +101,29 @@ pub enum Command {
 async fn main() -> anyhow::Result<()> {
     let args = Cli::try_parse()?;
 
-    // load ingot config
-    let file: &str = &format!("local://{}", args.manifest_path);
-    let file: VirtualFile = file.into();
-    let content = file.read_string(None).await?;
-    let config: Config = toml::from_str(&content)?;
-
-    // find local folders
-    let root = file.parent()?;
-    let mut local_dep_store = root.clone();
-    local_dep_store.append(PathElement::Path("target".into())); // todo move me to central folder w/ override
+    // load the workspace, a package without one is its own
+    let workspace = Workspace::load(Path::new(&args.manifest_path))?;
+    let target_folder = workspace.folder().join("target"); // todo move me to central folder w/ override
 
     // choose the output folders and load the locked versions
-    let backend = LocalFileBackend::new()?;
     let settings = CompilerSettings::dev();
-    let layout = Layout::new(&std::path::absolute(backend.resolve_path(&local_dep_store))?, settings.prefix());
-    let cargo_lock = backend.resolve_path(&root).join("Cargo.lock");
-    let lock = LockFile::load(layout.lock_file(), &cargo_lock)?;
+    let layout = Layout::new(&target_folder, settings.prefix());
+    let lock = LockFile::load(layout.lock_file(), &workspace.folder().join("Cargo.lock"))?;
 
-    // setup resolver
+    // setup resolver, the path is added as one element since absolute ones are not parsed correctly
+    let mut local_dep_store: VirtualFile = "local://.".into();
+    local_dep_store.append(PathElement::Path(target_folder.display().to_string()));
     let mut resolver = PackageResolver::new(local_dep_store, lock);
 
-    // resolve the root package from our config
-    let mut project = Project::from_config(&config, &root, &args.features, &mut resolver).await?;
+    // resolve the chosen packages
+    let mut project = Project::from_workspace(
+        &workspace,
+        &args.packages,
+        &args.features,
+        &mut resolver
+    ).await?;
     resolver.save_lock(layout.lock_file())?;
-    if let Command::Run { .. } = args.command {
-        anyhow::ensure!(
-            project.root().package_type() == PackageType::Bin,
-            "Cannot run package {:?}, it is a library without a src/main.rs",
-            project.root().name()
-        );
-    }
+    if let Command::Run { .. } = args.command { project = project.select_program()?; }
     project.resolve_project(&mut resolver).await?;
 
     // dispatch command
@@ -122,12 +133,14 @@ async fn main() -> anyhow::Result<()> {
             let built = Builder::new(settings, target, layout)
                 .build(&project)
                 .await?;
-            println!("Build complete and saved to {:?}", built.file);
+            for package in built { println!("Build complete and saved to {:?}", package.file); }
         },
         Command::Run { args } => {
             let mut builder = Builder::new(settings, BuildTarget::host().await?, layout);
             let built = builder.build(&project).await?;
-            let mut program = builder.program(project.root(), &built)?;
+            let (Some(package), Some(built)) = (project.roots().first(), built.first())
+                else { anyhow::bail!("There is no program to run") };
+            let mut program = builder.program(package, built)?;
             program.args(args);
             eprintln!("Running {:?}", built.file);
             start(program)?;

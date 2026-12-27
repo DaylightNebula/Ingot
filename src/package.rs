@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, fmt, path::PathBuf};
 
 use derive_more::Constructor;
 use getset::{CopyGetters, Getters, MutGetters, Setters};
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 /// * dependencies: Packages this package needs.
 /// * features: Every enabled feature of the package.
 /// * cargo_env: `CARGO_PKG_*` variables that describe the package.
-#[derive(Constructor, Getters, CopyGetters, MutGetters, Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Constructor, Getters, CopyGetters, MutGetters, Setters, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Package {
     #[getset(get = "pub")]
     id: PackageId,
@@ -41,7 +41,7 @@ pub struct Package {
     build_script: Option<PathBuf>,
     #[getset(get = "pub")]
     links: Option<String>,
-    #[getset(get = "pub")]
+    #[getset(get = "pub", set = "pub")]
     content_hash: String,
     #[getset(get = "pub", get_mut = "pub")]
     dependencies: Vec<Dependency>,
@@ -49,6 +49,13 @@ pub struct Package {
     features: Vec<String>,
     #[getset(get = "pub")]
     cargo_env: BTreeMap<String, String>
+}
+
+impl Package {
+    /// Checks if the package is in a local folder.
+    ///
+    /// The files of these can change, and like in cargo only these show their warnings.
+    pub fn is_local(&self) -> bool { matches!(self.id.source, PackageSource::Local { .. }) }
 }
 
 /// The identifier of a package containg its basic information including
@@ -94,14 +101,43 @@ pub struct Dependency {
 /// * Cargo: Published on crates.io, the default.
 /// * Local: Folder on this machine.
 /// * Remote: Url of a custom repository.
-/// * Git: Commit of a git repository.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+/// * Git: Package in a git repository, `folder` is its place in there if that is known.  Once it is
+///   loaded, `reference` is always the full hash of a commit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PackageSource {
     #[default]
     Cargo,
     Local { path: PathBuf },
     Remote { url: String },
-    Git { url: String, commit: String, branch: Option<String> }
+    Git { url: String, reference: GitReference, folder: Option<PathBuf> }
+}
+
+/// Which commit of a git repository is used.
+///
+/// Variants:
+/// * Default: Latest commit of `master` or `main`.
+/// * Branch: Latest commit of a branch.
+/// * Tag: Commit a tag points to.
+/// * Commit: Full or short hash of a commit.  Like in cargo, `rev` can also name a tag, branch or ref.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum GitReference {
+    #[default]
+    Default,
+    Branch(String),
+    Tag(String),
+    Commit(String)
+}
+
+impl fmt::Display for GitReference {
+    /// Writes the reference for messages and the lock file.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Default => write!(f, "default branch"),
+            Self::Branch(name) => write!(f, "branch {name}"),
+            Self::Tag(name) => write!(f, "tag {name}"),
+            Self::Commit(name) => write!(f, "commit {name}")
+        }
+    }
 }
 
 /// What kind of dependency is this?  Options: normal, build, or development.

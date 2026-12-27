@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, env, fs, path::Path};
+use std::{collections::BTreeMap, env, fs, path::{Path, PathBuf}};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -53,10 +53,13 @@ impl BuildUnit<'_> {
 /// Fields:
 /// * env: Environment variables that were read, `None` if they were not set.
 /// * files: Hash of every file or folder that was read, `None` if it did not exist.
+/// * root: Folder of the package, `None` if its location was not used.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedInputs {
     pub env: BTreeMap<String, Option<String>>,
-    pub files: BTreeMap<String, Option<String>>
+    pub files: BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<PathBuf>
 }
 
 impl ObservedInputs {
@@ -94,6 +97,7 @@ impl ObservedInputs {
         let mut current = Self::default();
         for name in self.env.keys() { current.add_env(name); }
         for path in self.files.keys() { current.add_file(root, path)?; }
+        if self.root.is_some() { current.root = Some(root.to_path_buf()); }
         Ok(current == *self)
     }
 }

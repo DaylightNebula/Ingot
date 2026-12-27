@@ -1,19 +1,87 @@
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::{BTreeSet, HashMap}, path::{Path, PathBuf}};
 
+use anyhow::Context;
 use nebfs::VirtualFile;
+use semver::{Version, VersionReq};
 
 use crate::{Dependency, LockFile, Package, PackageId, PackageSource};
 
 mod cargo;
+mod git;
+mod local;
 
-pub use cargo::{CargoResolver, CrateDependency, CrateMetadata, ManifestPackage, StringOrBool};
+pub use cargo::{CargoResolver, CrateDependency, CrateMetadata, ManifestLib, ManifestPackage, StringOrBool};
+pub use git::GitResolver;
+pub(crate) use git::hide_credentials;
+pub use local::LocalResolver;
+#[cfg(test)]
+pub(crate) use local::tests as test_packages;
 
 /// Finds packages by passing them to the resolver of their source.
 ///
 /// Fields:
-/// * cargo: Resolves packages from crates.io.
+/// * cargo: Resolves packages from crates.io, and selects the versions and features of every package.
+/// * sources: Resolvers of every other source.
 pub struct PackageResolver {
-    cargo: CargoResolver
+    cargo: CargoResolver,
+    sources: SourceResolvers
+}
+
+/// Resolvers for sources that have a single version of a package instead of an index.
+///
+/// Fields:
+/// * local: Resolves packages from local folders.
+/// * git: Resolves packages from git repositories.
+pub struct SourceResolvers {
+    local: LocalResolver,
+    git: GitResolver
+}
+
+/// A package whose source decides its version.
+///
+/// Fields:
+/// * source: Exact location of the package.  Dependencies with an equal source share the package, so
+///   it must not depend on how a manifest wrote the location.
+/// * metadata: Version, features and dependencies of the package.  The sources of the dependencies
+///   are passed to `SourceResolvers::load`.
+#[derive(Debug, Clone)]
+pub struct SourcePackage {
+    pub source: PackageSource,
+    pub metadata: CrateMetadata
+}
+
+impl SourceResolvers {
+    /// Creates a resolver for every source except crates.io.
+    ///
+    /// # Parameters
+    /// * local_dep_store: Folder that dependencies are saved to.
+    /// * lock: Commits of git repositories to start with.
+    pub fn new(local_dep_store: VirtualFile, lock: &LockFile) -> Self {
+        Self {
+            local: LocalResolver::default(),
+            git: GitResolver::new(local_dep_store, lock.commits().clone())
+        }
+    }
+
+    /// Loads the package a dependency points to, so it can be part of the selection.
+    ///
+    /// Called every time a dependency is visited, so resolvers have to remember what they loaded.
+    ///
+    /// # Parameters
+    /// * name: Name the package must have.
+    /// * source: Location from the manifest of the dependent.
+    ///
+    /// # Errors
+    /// * The package cannot be loaded or has another name.
+    /// * The source is not supported yet.
+    pub async fn load(&mut self, name: &str, source: &PackageSource) -> anyhow::Result<SourcePackage> {
+        match source {
+            PackageSource::Local { path } => self.local.load(name, path, None),
+            PackageSource::Git { url, reference, folder } =>
+                self.git.load(name, url, reference, folder.as_deref()).await,
+            x => anyhow::bail!("Cannot load package {name:?}, source {x:?} is not supported yet")
+        }
+    }
 }
 
 impl PackageResolver {
@@ -24,37 +92,140 @@ impl PackageResolver {
     /// * lock: Versions to prefer.
     pub fn new(local_dep_store: VirtualFile, lock: LockFile) -> Self {
         Self {
+            sources: SourceResolvers::new(local_dep_store.clone(), &lock),
             cargo: CargoResolver::new(reqwest::Client::new(), local_dep_store, lock)
         }
     }
 
-    /// Selects the features and dependencies of the root package and of everything it needs.
+    /// Selects the versions of everything a workspace needs, then the features of the chosen packages.
+    ///
+    /// Git dependencies start with the commit of the last build.  Only the remotes of those that the
+    /// chosen packages use are asked for a newer one, and everything is selected again if there is one,
+    /// since its dependencies can be different.
     ///
     /// # Parameters
-    /// * root: Metadata of the root package.
-    /// * requested: Features of the root package to enable.
+    /// * members: Metadata and folder of every package in the workspace, with the features to enable.
+    /// * chosen: The same for the packages to build, returns the id of each one.
     ///
     /// # Errors
     /// * No working set of versions and features was found, see `CargoResolver::select_crates`.
-    pub async fn select_dependencies(
+    /// * A git repository cannot be used, see `GitResolver::load`.
+    pub async fn select(
         &mut self,
-        root: &CrateMetadata,
-        requested: &BTreeSet<String>
-    ) -> anyhow::Result<(BTreeSet<String>, Vec<Dependency>)> {
-        self.cargo.select_crates(root, requested).await
+        members: &[(CrateMetadata, PathBuf, BTreeSet<String>)],
+        chosen: &[(CrateMetadata, PathBuf, BTreeSet<String>)]
+    ) -> anyhow::Result<Vec<PackageId>> {
+        // every round asks remotes that were not asked before, so this ends once all were
+        loop {
+            self.sources.git.start_selection();
+            if let Err(error) = self.select_versions(members).await {
+                // a manifest may need something that is newer than the commits of the last build
+                let unchecked = self.sources.git.unchecked_sources();
+                if !self.sources.git.refresh(&unchecked).await? { return Err(error) }
+                continue
+            }
+
+            let ids = self.select_features(chosen)?;
+            let used = self.cargo.used_sources();
+            if self.sources.git.refresh(&used).await? { continue }
+            self.sources.git.show_commits(&used)?;
+            return Ok(ids)
+        }
     }
 
-    /// Saves the selected versions to the lock file, if they changed.
+    /// Selects the versions of everything that some local packages need.
+    ///
+    /// # Parameters
+    /// * packages: Metadata and folder of every package, with the features to enable.
+    ///
+    /// # Errors
+    /// * No working set of versions and features was found, see `CargoResolver::select_crates`.
+    async fn select_versions(
+        &mut self,
+        packages: &[(CrateMetadata, PathBuf, BTreeSet<String>)]
+    ) -> anyhow::Result<()> {
+        // the packages can depend on each other, so select them like dependencies of a package
+        let deps = packages
+            .iter()
+            .map(|(metadata, folder, features)| CrateDependency {
+                name: metadata.name.clone(),
+                req: VersionReq::STAR,
+                features: features.iter().cloned().collect(),
+                optional: false,
+                default_features: false,
+                target: None,
+                kind: None,
+                package: None,
+                source: PackageSource::Local { path: folder.clone() }
+            })
+            .collect();
+        let root = CrateMetadata {
+            name: "workspace".to_string(),
+            vers: Version::new(0, 0, 0),
+            deps,
+            cksum: String::new(),
+            features: HashMap::new(),
+            features2: HashMap::new(),
+            yanked: false,
+            links: None
+        };
+        self.cargo.select_crates(&root, &BTreeSet::new(), &mut self.sources).await?;
+        Ok(())
+    }
+
+    /// Reduces the selection to some of the packages passed to `select_versions`, without changing any
+    /// version.  Features are only combined between what these packages need.
+    ///
+    /// # Parameters
+    /// * packages: Metadata and folder of every package, with the features to enable.
+    ///
+    /// # Errors
+    /// * A package was not selected before.
+    fn select_features(
+        &mut self,
+        packages: &[(CrateMetadata, PathBuf, BTreeSet<String>)]
+    ) -> anyhow::Result<Vec<PackageId>> {
+        let mut requests = Vec::new();
+        for (metadata, folder, features) in packages {
+            let SourcePackage { source, metadata } = self.sources.local.load(&metadata.name, folder, None)?;
+            requests.push((PackageId::new(metadata.name, metadata.vers, source), features.clone()));
+        }
+        self.cargo.select_features(&requests)?;
+        Ok(requests.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// Gets the features and dependencies that were selected for a package.
+    ///
+    /// # Parameters
+    /// * package_id: Package from any source.
+    ///
+    /// # Errors
+    /// * The package was not selected.
+    pub fn selection(
+        &self,
+        package_id: &PackageId
+    ) -> anyhow::Result<(BTreeSet<String>, Vec<Dependency>)> {
+        self.cargo.selection(package_id)
+    }
+
+    /// Saves the selected versions and commits to the lock file, if they changed.
     ///
     /// # Parameters
     /// * path: Lock file to write.
     ///
     /// # Errors
     /// * The lock file cannot be written.
-    pub fn save_lock(&mut self, path: &Path) -> anyhow::Result<()> { self.cargo.save_lock(path) }
+    pub fn save_lock(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.cargo.save_lock(path, self.sources.git.used_commits())
+    }
 
-    /// Counts every package selected by `select_dependencies`, without the root package.
-    pub fn package_count(&self) -> usize { self.cargo.selected_count() }
+    /// Counts some selected packages and everything they need.
+    ///
+    /// # Parameters
+    /// * packages: Packages to start with.
+    pub fn count_packages<'a>(&'a self, packages: impl IntoIterator<Item = &'a PackageId>) -> usize {
+        self.cargo.count_packages(packages)
+    }
 
     /// Loads a package into the local dependency store.
     ///
@@ -63,13 +234,20 @@ impl PackageResolver {
     ///
     /// # Errors
     /// * The package cannot be loaded from its source.
-    ///
-    /// # Panics
     /// * The source of the package is not supported yet.
     pub async fn resolve(&mut self, package_id: &PackageId) -> anyhow::Result<Package> {
         match package_id.source() {
             PackageSource::Cargo => self.cargo.resolve(package_id).await,
-            x => todo!("No resolution method for source {x:?}")
+            PackageSource::Local { path } => {
+                let (features, dependencies) = self.cargo.selection(package_id)?;
+                self.sources.local.resolve(package_id, path, features, dependencies)
+            },
+            PackageSource::Git { .. } => {
+                let (features, dependencies) = self.cargo.selection(package_id)?;
+                self.sources.git.resolve(package_id, features, dependencies)
+            },
+            x => anyhow::bail!("No resolution method for source {x:?}")
         }
+        .with_context(|| format!("Failed to resolve {:?} {}", package_id.name(), package_id.version()))
     }
 }

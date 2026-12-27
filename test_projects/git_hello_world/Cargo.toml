@@ -1,0 +1,8 @@
+[package]
+name = "git_hello_world"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+itoa = { git = "https://github.com/dtolnay/itoa", rev = "e2766b868e4ac1ae2bf5bea1ac43d4c0da23b899" }
+ryu = { git = "https://github.com/dtolnay/ryu", branch = "master" }

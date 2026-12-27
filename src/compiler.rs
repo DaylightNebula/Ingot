@@ -15,7 +15,7 @@ use crate::{DebugInfo, Edition, Lto, OptLevel, Package, PackageType, PanicStrate
 /// * crate_name: Name of the crate.
 /// * crate_type: Kind of file to compile.
 /// * path: Root source file.
-/// * is_root: Whether this is the package the user is building.
+/// * is_root: Whether this is a program the user is building.
 #[derive(Debug, Clone, Copy)]
 pub struct CrateSource<'a> {
     pub crate_name: &'a str,
@@ -110,8 +110,8 @@ impl CompilerSettings {
         // proc macros also need the proc_macro crate that is built into rustc
         if source.crate_type == PackageType::ProcMacro { command.args(["--extern", "proc_macro"]); }
 
-        // hide the lints of dependencies, only the root package should report them
-        if !source.is_root { command.args(["--cap-lints", "allow"]); }
+        // hide the lints of published packages, their users cannot fix them
+        if !package.is_local() { command.args(["--cap-lints", "allow"]); }
 
         command.arg(source.path);
         command

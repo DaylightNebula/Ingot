@@ -1,15 +1,21 @@
-use std::collections::{HashMap, HashSet};
+use std::{collections::{HashMap, HashSet}, path::Path};
 
 use anyhow::Context;
 use getset::Getters;
-use nebfs::{LocalFileBackend, VirtualFile};
 
-use crate::{Config, FeatureArgs, Package, PackageId, PackageSource, PackageType, PackageResolver, hash_bytes};
+use crate::{FeatureArgs, LoadedManifest, Package, PackageArgs, PackageId, PackageType, PackageResolver, Workspace};
 
+/// The packages that are built, and everything they need.
+///
+/// Fields:
+/// * roots: Packages the user asked for.  A program is only listed here, a library can also be in
+///   `packages` if another package needs it.
+/// * unresolved: Dependencies that still have to be loaded.
+/// * packages: Every dependency that is loaded.
 #[derive(Debug, Getters)]
 pub struct Project {
     #[getset(get = "pub")]
-    root: Package,
+    roots: Vec<Package>,
     #[getset(get = "pub")]
     unresolved: HashSet<PackageId>,
     #[getset(get = "pub")]
@@ -17,88 +23,110 @@ pub struct Project {
 }
 
 impl Project {
-    pub fn new(root: Package) -> Self {
-        let unresolved = root.dependencies()
+    /// Creates a project that has not loaded any dependency yet.
+    ///
+    /// # Parameters
+    /// * roots: Packages to build.
+    pub fn new(roots: Vec<Package>) -> Self {
+        let unresolved = roots
             .iter()
-            .map(|a| a.package().clone())
+            .flat_map(Package::dependencies)
+            .map(|dependency| dependency.package().clone())
             .collect();
 
         Self {
-            root,
+            roots,
             unresolved,
             packages: HashMap::default()
         }
     }
 
-    /// Creates a project from its config and selects the version and features of every crate it uses.
+    /// Creates a project from the packages the user chose, and selects the version and features of every
+    /// crate they use.
+    ///
+    /// Versions are always selected for the whole workspace with every feature, like cargo does for its
+    /// lock file.  So they stay the same no matter which member is built.
     ///
     /// # Parameters
-    /// * config: Parsed config of the root package.
-    /// * root_folder: Folder of the root package.
-    /// * features: Features of the root package to enable.
+    /// * workspace: Workspace of the packages.
+    /// * packages: Which members to use.
+    /// * features: Features of these members to enable.
     /// * resolver: Selects the crates, needed again to resolve the project.
     ///
     /// # Errors
-    /// * `root_folder` is not local, or has neither a `src/main.rs` nor a `src/lib.rs`.
+    /// * A chosen package does not exist, or has neither a `src/main.rs` nor a library.
+    /// * None of the chosen packages has a requested feature.
     /// * A dependency uses a custom repository, these are not supported yet.
     /// * No set of crate versions and features satisfies the dependencies.
-    pub async fn from_config(
-        config: &Config,
-        root_folder: &VirtualFile,
+    pub async fn from_workspace(
+        workspace: &Workspace,
+        packages: &PackageArgs,
         features: &FeatureArgs,
         resolver: &mut PackageResolver
     ) -> anyhow::Result<Project> {
-        let name = config.package().name();
+        // choose the packages and their features
+        let chosen = workspace.select(packages)?;
+        let mut requested = Vec::new();
+        for (folder, member) in &chosen {
+            let metadata = member.config.to_crate_metadata(folder)?;
+            let features = metadata.requested_features(features);
+            requested.push((metadata, folder.to_path_buf(), features));
+        }
+        for feature in &features.features {
+            anyhow::ensure!(
+                requested.iter().any(|(metadata, ..)| metadata.find_feature(feature).is_some()),
+                "Feature {feature:?} does not exist in any of the packages {:?}",
+                requested.iter().map(|(metadata, ..)| &metadata.name).collect::<Vec<_>>()
+            );
+        }
 
-        // reject anything we cannot resolve yet
+        // select the versions, a single package only needs those of the features it uses
+        let mut members = Vec::new();
+        if workspace.is_shared() {
+            let every_feature = FeatureArgs { all_features: true, ..Default::default() };
+            for (folder, member) in workspace.members() {
+                let metadata = member.config.to_crate_metadata(folder)?;
+                let features = metadata.requested_features(&every_feature);
+                members.push((metadata, folder.clone(), features));
+            }
+        }
+        let members = if workspace.is_shared() { &members } else { &requested };
+
+        // reduce that to what the chosen packages need
+        let ids = resolver.select(members, &requested).await?;
+        let mut roots = Vec::new();
+        for (id, (folder, member)) in ids.iter().zip(chosen) {
+            let root = create_root(id, folder, member, workspace.is_shared(), resolver)
+                .await
+                .with_context(|| format!("Failed to load package {:?}", id.name()))?;
+            roots.push(root);
+        }
+        Ok(Self::new(roots))
+    }
+
+    /// Reduces the project to its only program, must be called before it is resolved.
+    ///
+    /// # Errors
+    /// * There is no program, or more than one.
+    pub fn select_program(self) -> anyhow::Result<Self> {
+        let names = |roots: &[Package]| {
+            roots
+                .iter()
+                .map(|root| root.name().clone())
+                .collect::<Vec<_>>()
+        };
+        let all = names(&self.roots);
+        let programs = self.roots
+            .into_iter()
+            .filter(|root| root.package_type() == PackageType::Bin)
+            .collect::<Vec<_>>();
+        anyhow::ensure!(!programs.is_empty(), "Cannot run {all:?}, a program needs a src/main.rs");
         anyhow::ensure!(
-            root_folder.backend() == "local",
-            "Cannot resolve package {name:?}, only local packages are supported"
+            programs.len() == 1,
+            "Cannot choose which program to run, select one of {:?} with --package",
+            names(&programs)
         );
-
-        // find the package root and the files that define how it is built
-        let root = std::path::absolute(LocalFileBackend::new()?.resolve_path(&root_folder))?;
-        let main_root = root.join("src/main.rs");
-        let lib_root = root.join("src/lib.rs");
-        let manifest = config.package().manifest();
-        let build_script = manifest.build_script(&root);
-
-        // resolve lib root based on if main root or lib root exists
-        // todo get package type from config for libs
-        let (root_path, package_type) =
-            if main_root.metadata().is_ok() { (main_root, PackageType::Bin) }
-            else if lib_root.metadata().is_ok() { (lib_root, PackageType::Lib) }
-            else { anyhow::bail!("Failed to find lib.rs or main.rs file") };
-
-        // build the package id
-        let version = config.package().version().clone();
-        let id = PackageId::new(name.clone(), version, PackageSource::Local { path: root.clone() });
-
-        // select the features and dependencies
-        let metadata = config.to_crate_metadata()?;
-        let requested = metadata.requested_features(features);
-        let (features, deps) = resolver.select_dependencies(&metadata, &requested).await?;
-
-        // the source files are tracked while compiling, so only the manifest is hashed here
-        let content = tokio::fs::read(root.join("Cargo.toml")).await?;
-        let cargo_env = manifest.cargo_env(name, config.package().version(), &root);
-        let package = Package::new(
-            id,
-            name.clone(),
-            name.replace('-', "_"),
-            manifest.edition,
-            package_type,
-            root,
-            root_path,
-            build_script,
-            manifest.links.clone(),
-            hash_bytes(&content),
-            deps,
-            features.into_iter().collect(),
-            cargo_env
-        );
-
-        Ok(Self::new(package))
+        Ok(Self::new(programs))
     }
 
     pub fn is_fully_resolved(&self) -> bool {
@@ -106,8 +134,9 @@ impl Project {
     }
 
     pub async fn resolve_project(&mut self, resolver: &mut PackageResolver) -> anyhow::Result<()> {
+        let total = resolver.count_packages(&self.unresolved);
         while !self.is_fully_resolved() {
-            self.resolve_step(resolver).await?;
+            self.resolve_step(resolver, total).await?;
         }
 
         // dependencies that are not renamed use the crate name of their package
@@ -115,7 +144,7 @@ impl Project {
             .iter()
             .map(|(id, package)| (id.clone(), package.crate_name().clone()))
             .collect::<HashMap<_, _>>();
-        for package in self.packages.values_mut().chain([&mut self.root]) {
+        for package in self.packages.values_mut().chain(&mut self.roots) {
             for dependency in package.dependencies_mut() {
                 let is_renamed = dependency.name() != dependency.package().name();
                 let Some(crate_name) = crate_names.get(dependency.package()) else { continue };
@@ -126,7 +155,7 @@ impl Project {
         Ok(())
     }
 
-    pub async fn resolve_step(&mut self, resolver: &mut PackageResolver) -> anyhow::Result<()> {
+    pub async fn resolve_step(&mut self, resolver: &mut PackageResolver, total: usize) -> anyhow::Result<()> {
         let to_resolve = self.unresolved.clone();
         self.unresolved.clear();
 
@@ -135,7 +164,7 @@ impl Project {
 
             // load the package, everything in `packages` is already done
             let current = self.packages.len() + 1;
-            eprintln!("Fetching [{current}/{}] {}", resolver.package_count(), resolve.name());
+            eprintln!("Fetching [{current}/{total}] {}", resolve.name());
             let package = resolver.resolve(&resolve).await?;
 
             // queue the dependencies of this package for the next step
@@ -150,16 +179,16 @@ impl Project {
         Ok(())
     }
 
-    /// Lists every package the root package needs, each one after its own dependencies.
+    /// Lists every package the roots need, each one after its own dependencies.
     ///
-    /// Leaves out the root package.
+    /// Leaves out the roots, unless another package needs them as a library.
     ///
     /// # Errors
     /// * A dependency is not resolved yet, see `resolve_project`.
     pub fn build_order(&self) -> anyhow::Result<Vec<&Package>> {
         let mut visited = HashSet::new();
         let mut order = Vec::new();
-        self.add_dependencies(&self.root, &mut visited, &mut order)?;
+        for root in &self.roots { self.add_dependencies(root, &mut visited, &mut order)?; }
         Ok(order)
     }
 
@@ -182,4 +211,43 @@ impl Project {
 
         Ok(())
     }
+}
+
+/// Loads a package the user asked for, as a program if it has a `src/main.rs`.
+async fn create_root(
+    id: &PackageId,
+    folder: &Path,
+    member: &LoadedManifest,
+    is_shared: bool,
+    resolver: &mut PackageResolver
+) -> anyhow::Result<Package> {
+    // todo get package type from config for libs that are not in a workspace
+    let main_root = folder.join("src/main.rs");
+    let lib_root = folder.join("src/lib.rs");
+    let (root_path, package_type) =
+        if main_root.is_file() { (main_root, PackageType::Bin) }
+        else if is_shared {
+            // other members can depend on this library, so it has to be exactly the same package
+            return resolver.resolve(id).await
+        }
+        else if lib_root.is_file() { (lib_root, PackageType::Lib) }
+        else { anyhow::bail!("Failed to find lib.rs or main.rs file") };
+
+    let (features, dependencies) = resolver.selection(id)?;
+    let (name, manifest) = (id.name(), member.config.package().manifest());
+    Ok(Package::new(
+        id.clone(),
+        name.clone(),
+        name.replace('-', "_"),
+        manifest.edition,
+        package_type,
+        folder.to_path_buf(),
+        root_path,
+        manifest.build_script(folder),
+        manifest.links.clone(),
+        member.content_hash.clone(),
+        dependencies,
+        features.into_iter().collect(),
+        manifest.cargo_env(name, id.version(), folder)
+    ))
 }

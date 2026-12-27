@@ -134,6 +134,9 @@ impl ScriptOutput {
         let lists_inputs = !self.rerun_env.is_empty() || !self.rerun_files.is_empty();
         if is_local && !lists_inputs { observed.add_file(root, "")?; }
 
+        // scripts can always read the folder they run in
+        if is_local { observed.root = Some(root.to_path_buf()); }
+
         Ok(observed)
     }
 

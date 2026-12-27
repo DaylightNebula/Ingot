@@ -18,13 +18,16 @@ const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 /// * version: Version of the format.
 /// * cargo_lock: Hash of the `Cargo.lock` this was created from, if there was one.
 /// * packages: Every selected package, sorted.
+/// * commits: Commits that were used of git repositories, sorted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockFile {
     version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cargo_lock: Option<String>,
     #[serde(default, rename = "package")]
-    packages: BTreeSet<LockedPackage>
+    packages: BTreeSet<LockedPackage>,
+    #[serde(default, rename = "git", skip_serializing_if = "BTreeSet::is_empty")]
+    commits: BTreeSet<LockedCommit>
 }
 
 /// A selected version of a package.
@@ -38,6 +41,19 @@ pub struct LockedPackage {
     pub name: String,
     pub version: Version,
     pub checksum: String
+}
+
+/// The commit a branch or tag had, only used while the repository cannot be reached.
+///
+/// Fields:
+/// * url: Url of the repository.
+/// * reference: What the manifest asked for, see `GitReference`.
+/// * commit: Full hash of the commit.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LockedCommit {
+    pub url: String,
+    pub reference: String,
+    pub commit: String
 }
 
 /// The parts of `Cargo.lock` that are used.
@@ -79,11 +95,10 @@ impl LockFile {
             .ok()
             .and_then(|content| toml::from_str::<Self>(&content).ok())
             .filter(|lock| lock.version == LOCK_VERSION);
-        if let Some(existing) = existing
-            && (cargo_hash.is_none() || existing.cargo_lock == cargo_hash)
-        {
-            return Ok(existing)
-        }
+        let commits = match existing {
+            Some(lock) if cargo_hash.is_none() || lock.cargo_lock == cargo_hash => return Ok(lock),
+            existing => existing.map(|lock| lock.commits).unwrap_or_default()
+        };
 
         // otherwise take every crates.io package from cargo's
         let cargo: CargoLock = toml::from_str(&cargo_content.unwrap_or_default())
@@ -95,7 +110,7 @@ impl LockFile {
                 Some(LockedPackage { name, version, checksum: checksum? })
             })
             .collect();
-        Ok(Self { version: LOCK_VERSION, cargo_lock: cargo_hash, packages })
+        Ok(Self { version: LOCK_VERSION, cargo_lock: cargo_hash, packages, commits })
     }
 
     /// Finds the locked checksum of a version, `None` if that version is not locked.
@@ -110,6 +125,9 @@ impl LockFile {
             .map(|package| package.checksum.as_str())
     }
 
+    /// Gets the commits that were used of git repositories.
+    pub fn commits(&self) -> &BTreeSet<LockedCommit> { &self.commits }
+
     /// Checks if a locked version of a package can be used for a range.
     ///
     /// # Parameters
@@ -121,16 +139,23 @@ impl LockFile {
             .any(|package| package.name == name && range.matches(&package.version))
     }
 
-    /// Replaces the locked packages and saves the lock file if they changed.
+    /// Replaces the locked packages and commits, and saves the lock file if they changed.
     ///
     /// # Parameters
     /// * path: Lock file of ingot.
     /// * packages: Every package that was selected.
+    /// * commits: Every commit that was used of a git repository.
     ///
     /// # Errors
     /// * The lock file cannot be written.
-    pub fn update(&mut self, path: &Path, packages: BTreeSet<LockedPackage>) -> anyhow::Result<()> {
+    pub fn update(
+        &mut self,
+        path: &Path,
+        packages: BTreeSet<LockedPackage>,
+        commits: BTreeSet<LockedCommit>
+    ) -> anyhow::Result<()> {
         self.packages = packages;
+        self.commits = commits;
         let content = toml::to_string(self).context("Failed to serialize the lock file")?;
         if fs::read_to_string(path).is_ok_and(|existing| existing == content) { return Ok(()) }
 
@@ -183,7 +208,7 @@ mod tests {
             version: Version::new(2, 0, 0),
             checksum: "other".to_string()
         };
-        lock.update(&path, BTreeSet::from([package]))?;
+        lock.update(&path, BTreeSet::from([package]), BTreeSet::new())?;
         assert_eq!(LockFile::load(&path, &cargo_lock)?, lock);
 
         // changing it starts over, deleting it does not
@@ -201,12 +226,12 @@ mod tests {
     fn saves_a_new_seed_even_if_the_packages_match() -> anyhow::Result<()> {
         let folder = test_folder("reseed")?;
         let (path, cargo_lock) = (folder.join("ingot.lock"), folder.join("Cargo.lock"));
-        LockFile::load(&path, &cargo_lock)?.update(&path, BTreeSet::new())?;
+        LockFile::load(&path, &cargo_lock)?.update(&path, BTreeSet::new(), BTreeSet::new())?;
         write_cargo_lock(&cargo_lock, "1.0.0")?;
 
         let mut lock = LockFile::load(&path, &cargo_lock)?;
         let packages = lock.packages.clone();
-        lock.update(&path, packages)?;
+        lock.update(&path, packages, BTreeSet::new())?;
         assert!(fs::read_to_string(&path)?.contains("1.0.0"));
 
         fs::remove_dir_all(&folder)?;

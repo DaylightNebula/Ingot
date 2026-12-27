@@ -7,9 +7,19 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use tar::Archive;
 
-use crate::{BuildTarget, Dependency, DependencyKind, Edition, FeatureArgs, LockFile, LockedPackage, Package, PackageId, PackageSource, PackageType, hash_bytes};
+use crate::{BuildTarget, Dependency, DependencyKind, Edition, FeatureArgs, LockFile, LockedCommit, LockedPackage, Package, PackageId, PackageSource, PackageType, SourcePackage, SourceResolvers, hash_bytes};
+
+/// Name and version of a crate from crates.io.
+type CrateVersion = (String, Version);
+
+/// A range of versions, and the crate that asked for it.  `None` if that has no other versions to try,
+/// like the root package.
+type DependentRange = (VersionReq, Option<CrateVersion>);
 
 /// Selects crates from crates.io and loads them into the local dependency store.
+///
+/// Packages from other sources are part of the same selection, so they share crates and features with
+/// everything else.  They are loaded by `SourceResolvers`.
 ///
 /// Fields:
 /// * http_client: Client used for every download.
@@ -17,12 +27,14 @@ use crate::{BuildTarget, Dependency, DependencyKind, Edition, FeatureArgs, LockF
 /// * index: Index entries loaded so far, by crate name.
 /// * saved: Crates whose index entries come from an earlier build, they can miss newer versions.
 /// * use_saved: Whether index entries of an earlier build can be used.
-/// * selected: Selected crates, with at most one version per compatible range.
+/// * selected: Selected packages, with at most one version per compatible range or other source.
 /// * unused_ranges: Ranges of dependencies for other targets, they limit crates that are selected.
 /// * requests: Requests whose features and dependencies still need to be selected.
 /// * shared_ranges: Ranges that caused a conflict, versions matching all of them are preferred.
-/// * banned: Versions that caused a conflict and cannot be selected.
+/// * banned: Sets of other versions that a version conflicts with.  It cannot be selected while all
+///   versions of one of its sets are.
 /// * lock: Versions of the last build, preferred over newer ones.
+/// * to_lock: Crates that `select_crates` selected, `save_lock` saves them.
 pub struct CargoResolver {
     http_client: reqwest::Client,
     local_dep_store: VirtualFile,
@@ -33,8 +45,9 @@ pub struct CargoResolver {
     unused_ranges: Vec<UnusedRange>,
     requests: VecDeque<CrateRequest>,
     shared_ranges: HashMap<(String, Compat), Vec<VersionReq>>,
-    banned: HashSet<(String, Version)>,
-    lock: LockFile
+    banned: HashMap<CrateVersion, Vec<BTreeSet<CrateVersion>>>,
+    lock: LockFile,
+    to_lock: BTreeSet<LockedPackage>
 }
 
 /// Metadata of one published version of a crate, as stored in the crates.io index.
@@ -89,17 +102,20 @@ pub struct CrateDependency {
     pub source: PackageSource
 }
 
-/// A semver compatible range, versions in the same one can replace each other.
+/// What a selected package can be shared for.  Versions of a crate in the same semver compatible range
+/// can replace each other, packages from other sources only have one version.
 ///
 /// Variants:
 /// * Major: Every `x.*.*` version, for `x` above 0.
 /// * Minor: Every `0.x.*` version, for `x` above 0.
 /// * Patch: Only version `0.0.x`.
+/// * Source: Only the package at this location, never a crate from crates.io with the same name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Compat {
     Major(u64),
     Minor(u64),
-    Patch(u64)
+    Patch(u64),
+    Source(PackageSource)
 }
 
 impl From<&Version> for Compat {
@@ -116,18 +132,21 @@ impl From<&Version> for Compat {
 /// A crate version that is part of the build, shared by everything that depends on it.
 ///
 /// Fields:
-/// * metadata: Index entry of the selected version.
-/// * ranges: Every range that dependents asked for.
+/// * source: Where the package comes from.
+/// * metadata: Index entry of the selected version, or the same data from a manifest.
+/// * ranges: Every range that was asked for, and by which dependent.
 /// * requested_features: Features that dependents asked for.
 /// * features: Every enabled feature, including those enabled by other features.
-/// * dependencies: Dependencies that are used with these features on this target.
+/// * dependencies: Dependencies that are used with these features on this target, with their index in
+///   `metadata`.
 #[derive(Debug, Clone)]
 struct SelectedCrate {
+    source: PackageSource,
     metadata: CrateMetadata,
-    ranges: Vec<VersionReq>,
+    ranges: Vec<DependentRange>,
     requested_features: BTreeSet<String>,
     features: BTreeSet<String>,
-    dependencies: Vec<Dependency>
+    dependencies: Vec<(usize, Dependency)>
 }
 
 /// Features that a dependent needs from a selected crate.
@@ -156,20 +175,20 @@ struct CrateRequest {
 struct UnusedRange {
     name: String,
     range: VersionReq,
-    dependent: Option<(String, Version)>
+    dependent: Option<CrateVersion>
 }
 
 /// A set of selected versions that cannot work, another set has to be tried.
 ///
 /// Fields:
 /// * message: What went wrong.
-/// * culprit: Crate version to avoid, `None` if the root package is at fault.
+/// * culprits: Crate versions that cannot be used together, empty if the root package is at fault.
 /// * shared: Crate that is needed in several ranges, and those ranges.
 #[derive(Debug, Clone)]
 struct VersionConflict {
     message: String,
-    culprit: Option<(String, Version)>,
-    shared: Option<((String, Compat), Vec<VersionReq>)>
+    culprits: BTreeSet<CrateVersion>,
+    shared: Option<((String, Compat), Vec<DependentRange>)>
 }
 
 impl fmt::Display for VersionConflict {
@@ -294,13 +313,18 @@ impl ManifestPackage {
 /// Cargo's edition for packages that do not set one.
 fn oldest_edition() -> Edition { Edition::E2015 }
 
-/// The `[lib]` section of a published crate.
-#[derive(Debug, Default, Deserialize)]
-struct ManifestLib {
-    name: Option<String>,
-    path: Option<PathBuf>,
+/// The `[lib]` section of a package.
+///
+/// Fields:
+/// * name: Name of the crate, the name of the package if there is none.
+/// * path: Root source file, `src/lib.rs` if there is none.
+/// * proc_macro: Whether the library is a procedural macro.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ManifestLib {
+    pub name: Option<String>,
+    pub path: Option<PathBuf>,
     #[serde(default, rename = "proc-macro", alias = "proc_macro")]
-    proc_macro: bool
+    pub proc_macro: bool
 }
 
 impl CargoResolver {
@@ -321,32 +345,59 @@ impl CargoResolver {
             unused_ranges: Vec::new(),
             requests: VecDeque::new(),
             shared_ranges: HashMap::new(),
-            banned: HashSet::new(),
-            lock
+            banned: HashMap::new(),
+            lock,
+            to_lock: BTreeSet::new()
         }
     }
 
     /// Saves the selected versions to the lock file, if they changed.
     ///
+    /// Only has crates from crates.io, the version of other packages is always read from their source.
+    ///
     /// # Parameters
     /// * path: Lock file to write.
+    /// * commits: Commits that were used of git repositories.
     ///
     /// # Errors
     /// * The lock file cannot be written.
-    pub fn save_lock(&mut self, path: &Path) -> anyhow::Result<()> {
-        let packages = self.selected
-            .values()
-            .map(|SelectedCrate { metadata, .. }| LockedPackage {
-                name: metadata.name.clone(),
-                version: metadata.vers.clone(),
-                checksum: metadata.cksum.clone()
-            })
-            .collect();
-        self.lock.update(path, packages)
+    pub fn save_lock(&mut self, path: &Path, commits: BTreeSet<LockedCommit>) -> anyhow::Result<()> {
+        self.lock.update(path, self.to_lock.clone(), commits)
     }
 
-    /// Counts the crates selected by `select_crates`.
-    pub fn selected_count(&self) -> usize { self.selected.len() }
+    /// Counts some selected packages and everything they need.
+    ///
+    /// # Parameters
+    /// * packages: Packages to start with.
+    pub fn count_packages<'a>(&'a self, packages: impl IntoIterator<Item = &'a PackageId>) -> usize {
+        let mut queue = packages
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut found = HashSet::new();
+        while let Some(package) = queue.pop() {
+            if !found.insert(package) { continue }
+            let selected = self.selected.get(&selection_key(package));
+            queue.extend(selected.into_iter().flat_map(|selected| {
+                selected.dependencies.iter().map(|(_, dependency)| dependency.package())
+            }));
+        }
+        found.len()
+    }
+
+    /// Gets the features and dependencies that `select_crates` selected for a package.
+    ///
+    /// # Parameters
+    /// * package_id: Package from any source.
+    ///
+    /// # Errors
+    /// * The package was not selected.
+    pub fn selection(
+        &self,
+        package_id: &PackageId
+    ) -> anyhow::Result<(BTreeSet<String>, Vec<Dependency>)> {
+        let selected = self.find_selected(package_id)?;
+        Ok((selected.features.clone(), selected.used_dependencies()))
+    }
 
     /// Resolves a crates.io package into the internal `Package` representation.
     ///
@@ -365,11 +416,9 @@ impl CargoResolver {
         let version = package_id.version();
 
         // get the selected features and dependencies
-        let SelectedCrate { metadata, features, dependencies, .. } = self.selected
-            .get(&(name.clone(), Compat::from(version)))
-            .filter(|selected| selected.metadata.vers == *version)
-            .with_context(|| format!("Crate {name:?} with version {version} was not selected"))?
-            .clone();
+        let selected = self.find_selected(package_id)?;
+        let dependencies = selected.used_dependencies();
+        let SelectedCrate { metadata, features, .. } = selected.clone();
 
         // determine file locations for everyting
         let mut cargo_folder = self.local_dep_store.clone();
@@ -420,33 +469,54 @@ impl CargoResolver {
 
     /// Selects the features and dependencies of the root package and of every crate it needs.
     ///
-    /// Starts over with other versions if the selected ones conflict.  This finds a working set in
-    /// most cases, but not always, since only one crate is blamed for each conflict.
+    /// Starts over if the selected versions conflict, and remembers which ones cannot be used together.
+    /// This finds a working set in most cases, but not always, since a range that allows several
+    /// incompatible versions only tries the best one.
     ///
     /// # Parameters
     /// * root: Metadata of the root package.
     /// * requested: Features of the root package to enable.
+    /// * sources: Loads the packages that are not from crates.io.
     ///
     /// # Errors
     /// * The build target cannot be read from rustc.
     /// * The index of a crate cannot be downloaded.
+    /// * A package from another source cannot be loaded, or has the wrong version.
+    /// * Packages depend on each other in a cycle.
     /// * A requested feature does not exist.
     /// * No working set of versions was found, returns the first conflict.
     pub async fn select_crates(
         &mut self,
         root: &CrateMetadata,
-        requested: &BTreeSet<String>
+        requested: &BTreeSet<String>,
+        sources: &mut SourceResolvers
     ) -> anyhow::Result<(BTreeSet<String>, Vec<Dependency>)> {
         let target = BuildTarget::host().await?;
         let enabled = root
             .expand_features(requested)
             .with_context(|| format!("Failed to enable features of {:?}", root.name))?;
 
+        // conflicts of an earlier selection may not exist anymore, for example with a newer git commit
+        self.shared_ranges.clear();
+        self.banned.clear();
+
         // try again after each conflict, until there is nothing left to change
         let mut first_error = None;
         loop {
-            let error = match self.try_select_crates(root, &enabled, &target).await {
-                Ok(dependencies) => return Ok((enabled.features, dependencies)),
+            let error = match self.try_select_crates(root, &enabled, &target, sources).await {
+                Ok(dependencies) => {
+                    self.to_lock = self.selected
+                        .values()
+                        .filter(|selected| selected.source == PackageSource::Cargo)
+                        .map(|SelectedCrate { metadata, .. }| LockedPackage {
+                            name: metadata.name.clone(),
+                            version: metadata.vers.clone(),
+                            checksum: metadata.cksum.clone()
+                        })
+                        .collect();
+                    let dependencies = dependencies.into_iter().map(|(_, dependency)| dependency).collect();
+                    return Ok((enabled.features, dependencies))
+                },
                 Err(error) => error
             };
             let Some(conflict) = error.downcast_ref::<VersionConflict>().cloned()
@@ -462,6 +532,86 @@ impl CargoResolver {
         }
     }
 
+    /// Lists the source of every dependency that is selected, as it is in the manifest.
+    pub fn used_sources(&self) -> BTreeSet<PackageSource> {
+        self.selected
+            .values()
+            .flat_map(|selected| {
+                selected.dependencies.iter().map(|(index, _)| selected.metadata.deps[*index].source.clone())
+            })
+            .collect()
+    }
+
+    /// Reduces the selection to what some packages need with fewer features.
+    ///
+    /// Keeps the versions that `select_crates` selected, so they do not depend on which packages of a
+    /// workspace are built.
+    ///
+    /// # Parameters
+    /// * packages: Packages to keep and their requested features, which must have been part of the
+    ///   earlier selection.
+    ///
+    /// # Errors
+    /// * A package was not selected, or has no feature with a requested name.
+    pub fn select_features(
+        &mut self,
+        packages: &[(PackageId, BTreeSet<String>)]
+    ) -> anyhow::Result<()> {
+        let all = std::mem::take(&mut self.selected);
+        let mut requests = packages
+            .iter()
+            .map(|(id, features)| (selection_key(id), features.clone()))
+            .collect::<VecDeque<_>>();
+        while let Some((key, features)) = requests.pop_front() {
+            let full = all
+                .get(&key)
+                .with_context(|| format!("Package {:?} was never selected", key.0))?;
+
+            // merge the requested features, skip the package if nothing changed
+            let is_new = !self.selected.contains_key(&key);
+            let selected = self.selected
+                .entry(key)
+                .or_insert_with(|| SelectedCrate::new(full.source.clone(), full.metadata.clone()));
+            let old_count = selected.requested_features.len();
+            selected.requested_features.extend(features);
+            if !is_new && selected.requested_features.len() == old_count { continue }
+
+            // keep the dependencies that are still used
+            let enabled = full.metadata
+                .expand_features(&selected.requested_features)
+                .with_context(|| format!("Failed to enable features of {:?}", full.metadata.name))?;
+            selected.features = enabled.features.clone();
+            selected.dependencies.clear();
+            for (index, dependency) in &full.dependencies {
+                let dep = &full.metadata.deps[*index];
+                if dep.optional && !enabled.deps.contains(&dep.name) { continue }
+                let features = enabled.features_of(dep);
+                let id = dependency.package().clone();
+                let key = selection_key(&id);
+
+                let mut requested = features
+                    .iter()
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                let has_default = all
+                    .get(&key)
+                    .is_some_and(|selected| selected.metadata.features.contains_key("default"));
+                if dep.default_features && has_default { requested.insert("default".to_string()); }
+                requests.push_back((key, requested));
+                let dependency = Dependency::new(
+                    dependency.name().clone(),
+                    dependency.crate_name().clone(),
+                    id,
+                    features,
+                    dependency.kind()
+                );
+                selected.dependencies.push((*index, dependency));
+            }
+        }
+
+        Ok(())
+    }
+
     /// Selects every crate once.  Fails with a `VersionConflict` if other versions may work.
     ///
     /// A crate is visited again whenever it gains features, since those can enable dependencies.
@@ -469,14 +619,17 @@ impl CargoResolver {
         &mut self,
         root: &CrateMetadata,
         enabled: &EnabledFeatures,
-        target: &BuildTarget
-    ) -> anyhow::Result<Vec<Dependency>> {
+        target: &BuildTarget,
+        sources: &mut SourceResolvers
+    ) -> anyhow::Result<Vec<(usize, Dependency)>> {
         self.selected.clear();
         self.unused_ranges.clear();
         self.requests.clear();
         let mut visited = HashSet::new();
 
-        let root_dependencies = self.select_dependencies(root, enabled, target, None).await?;
+        let root_dependencies = self
+            .select_dependencies(root, enabled, target, None, sources)
+            .await?;
         while let Some(request) = self.requests.pop_front() {
             let selected = self.selected
                 .get_mut(&request.key)
@@ -494,15 +647,18 @@ impl CargoResolver {
             // find out what those features enable, other versions may have different features
             let metadata = selected.metadata.clone();
             let id = (metadata.name.clone(), metadata.vers.clone());
+
+            // only crates.io has other versions to try, so nothing else is to blame for a conflict
+            let culprit = (selected.source == PackageSource::Cargo).then_some(&id);
             let enabled = metadata
                 .expand_features(&selected.requested_features)
                 .map_err(|error| VersionConflict {
                     message: format!("Failed to enable features of {:?} {}: {error}", id.0, id.1),
-                    culprit: Some(id.clone()),
+                    culprits: culprit.cloned().into_iter().collect(),
                     shared: None
                 })?;
             let dependencies = self
-                .select_dependencies(&metadata, &enabled, target, Some(&id))
+                .select_dependencies(&metadata, &enabled, target, culprit, sources)
                 .await
                 .with_context(|| format!("Failed to select dependencies of {:?} {}", id.0, id.1))?;
 
@@ -514,7 +670,60 @@ impl CargoResolver {
         }
 
         self.check_unused_ranges()?;
+        self.check_local_versions()?;
+        let mut done = HashSet::new();
+        for key in self.selected.keys() { self.check_cycles(key, &mut Vec::new(), &mut done)?; }
         Ok(root_dependencies)
+    }
+
+    /// Finds a selected package from any source.
+    fn find_selected(&self, package_id: &PackageId) -> anyhow::Result<&SelectedCrate> {
+        let (name, version) = (package_id.name(), package_id.version());
+        self.selected
+            .get(&selection_key(package_id))
+            .filter(|selected| selected.metadata.vers == *version)
+            .with_context(|| format!("Package {name:?} with version {version} was not selected"))
+    }
+
+    /// Rejects two folders that contain the same version of a package, like cargo does.
+    fn check_local_versions(&self) -> anyhow::Result<()> {
+        let mut folders = HashMap::new();
+        for SelectedCrate { source, metadata, .. } in self.selected.values() {
+            let PackageSource::Local { path } = source else { continue };
+            let CrateMetadata { name, vers, .. } = metadata;
+            if let Some(other) = folders.insert((name, vers), path) {
+                anyhow::bail!("Local package {name:?} {vers} exists in both {other:?} and {path:?}");
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Checks that a package does not need itself.  `path` has the packages that lead to it, and `done`
+    /// those that were already checked.
+    fn check_cycles(
+        &self,
+        key: &(String, Compat),
+        path: &mut Vec<(String, Compat)>,
+        done: &mut HashSet<(String, Compat)>
+    ) -> anyhow::Result<()> {
+        if done.contains(key) { return Ok(()) }
+        if let Some(start) = path.iter().position(|visited| visited == key) {
+            let names = path[start..]
+                .iter()
+                .chain([key])
+                .map(|(name, _)| format!("{name:?}"))
+                .collect::<Vec<_>>();
+            anyhow::bail!("Packages depend on each other in a cycle: {}", names.join(" -> "));
+        }
+
+        path.push(key.clone());
+        for (_, dependency) in self.selected.get(key).into_iter().flat_map(|selected| &selected.dependencies) {
+            self.check_cycles(&selection_key(dependency.package()), path, done)?;
+        }
+        path.pop();
+        done.insert(key.clone());
+        Ok(())
     }
 
     /// Checks the selected versions against the dependencies for other targets, like cargo does.
@@ -524,48 +733,57 @@ impl CargoResolver {
         for UnusedRange { name, range, dependent } in &self.unused_ranges {
             let selected = self.selected
                 .values()
-                .filter(|selected| selected.metadata.name == *name)
+                .filter(|selected| selected.is_published(name))
                 .collect::<Vec<_>>();
             if selected.iter().any(|selected| range.matches(&selected.metadata.vers)) { continue }
 
-            // cargo can add another version, unless it has to replace one that is selected
-            let keys = self.index
-                .get(name)
-                .into_iter()
-                .flatten()
-                .filter(|entry| range.matches(&entry.vers))
-                .map(|entry| (name.clone(), Compat::from(&entry.vers)))
-                .collect::<BTreeSet<_>>();
-            let Some(key) = keys.last().filter(|_| {
-                keys.iter().all(|key| self.selected.contains_key(key))
-            }) else { continue };
-
-            let selected = &self.selected[key];
+            // the version has to work for every other target too, not only for this one
+            let Some(key) = self.find_replaced(name, range) else { continue };
+            let selected = &self.selected[&key];
             let mut ranges = selected.ranges.clone();
-            ranges.push(range.clone());
+            let unused_ranges = self.unused_ranges
+                .iter()
+                .filter(|unused| self.find_replaced(&unused.name, &unused.range).as_ref() == Some(&key))
+                .map(|unused| (unused.range.clone(), unused.dependent.clone()));
+            ranges.extend(unused_ranges);
             anyhow::bail!(VersionConflict {
                 message: format!(
                     "Crate {name:?} is needed as {range} on another target, but {} is selected",
                     selected.metadata.vers
                 ),
-                culprit: dependent.clone(),
-                shared: Some((key.clone(), ranges))
+                culprits: dependent.iter().cloned().collect(),
+                shared: Some((key, ranges))
             });
         }
 
         Ok(())
     }
 
-    /// Selects every dependency of a package that is used with its enabled features.
+    /// Finds the selected crate that has to change if it does not match `range`.  Returns `None` if
+    /// cargo can add another version next to the selected ones.
+    fn find_replaced(&self, name: &str, range: &VersionReq) -> Option<(String, Compat)> {
+        let keys = self.index
+            .get(name)?
+            .iter()
+            .filter(|entry| range.matches(&entry.vers))
+            .map(|entry| (name.to_string(), Compat::from(&entry.vers)))
+            .collect::<BTreeSet<_>>();
+        if !keys.iter().all(|key| self.selected.contains_key(key)) { return None }
+        keys.into_iter().next_back()
+    }
+
+    /// Selects every dependency of a package that is used with its enabled features, and returns them with
+    /// their index in the metadata.
     async fn select_dependencies(
         &mut self,
         metadata: &CrateMetadata,
         enabled: &EnabledFeatures,
         target: &BuildTarget,
-        dependent: Option<&(String, Version)>
-    ) -> anyhow::Result<Vec<Dependency>> {
+        dependent: Option<&(String, Version)>,
+        sources: &mut SourceResolvers
+    ) -> anyhow::Result<Vec<(usize, Dependency)>> {
         let mut dependencies = Vec::new();
-        for dep in &metadata.deps {
+        for (index, dep) in metadata.deps.iter().enumerate() {
             // todo use the dev dependencies of the root package for tests
             let kind = match dep.kind.as_deref() {
                 Some("dev") => continue,
@@ -584,23 +802,60 @@ impl CargoResolver {
                 continue
             }
 
-            // add the features that this package's own features enable on the dependency
-            let mut features = dep.features.clone();
-            features.extend(enabled.dep_features.get(&dep.name).into_iter().flatten().cloned());
+            let features = enabled.features_of(dep);
 
             // only crates.io has versions to select from
-            let version = if dep.source == PackageSource::Cargo {
-                self.request_crate(dep, &features, dependent).await?
-            } else { Version::new(0, 0, 0) };
-
-            // renamed dependencies store their real name in `package`
-            let name = dep.package.as_ref().unwrap_or(&dep.name);
-            let id = PackageId::new(name.clone(), version, dep.source.clone());
+            let id = if dep.source == PackageSource::Cargo {
+                let version = self.request_crate(dep, &features, dependent).await?;
+                let name = dep.package.as_ref().unwrap_or(&dep.name);
+                PackageId::new(name.clone(), version, PackageSource::Cargo)
+            } else {
+                self.request_source(dep, &features, sources).await?
+            };
             let crate_name = dep.name.replace('-', "_");
-            dependencies.push(Dependency::new(dep.name.clone(), crate_name, id, features, kind));
+            let dependency = Dependency::new(dep.name.clone(), crate_name, id, features, kind);
+            dependencies.push((index, dependency));
         }
 
         Ok(dependencies)
+    }
+
+    /// Selects the package at the source of a dependency and queues its features.
+    async fn request_source(
+        &mut self,
+        dep: &CrateDependency,
+        features: &[String],
+        sources: &mut SourceResolvers
+    ) -> anyhow::Result<PackageId> {
+        // renamed dependencies store their real name in `package`
+        let name = dep.package.as_ref().unwrap_or(&dep.name);
+        let SourcePackage { source, metadata } = sources
+            .load(name, &dep.source)
+            .await
+            .with_context(|| format!("Failed to load dependency {:?}", dep.name))?;
+
+        // no range also allows prereleases, which `*` does not match
+        let version = metadata.vers.clone();
+        anyhow::ensure!(
+            dep.req == VersionReq::STAR || dep.req.matches(&version),
+            "Dependency {:?} needs version {}, but {source:?} has version {version}",
+            dep.name,
+            dep.req
+        );
+
+        // select the package, then queue the features since they may enable more dependencies
+        let id = PackageId::new(name.clone(), version, source.clone());
+        let key = selection_key(&id);
+        self.selected
+            .entry(key.clone())
+            .or_insert_with(|| SelectedCrate::new(source, metadata));
+        self.requests.push_back(CrateRequest {
+            key,
+            features: features.to_vec(),
+            default_features: dep.default_features
+        });
+
+        Ok(id)
     }
 
     /// Selects a version for a dependency and queues its features, sharing versions if possible.
@@ -617,13 +872,14 @@ impl CargoResolver {
         // share an already selected version, otherwise pick the best one
         let selected = self.selected
             .values()
+            .filter(|selected| selected.is_published(name))
             .map(|selected| &selected.metadata)
-            .find(|metadata| metadata.name == *name && req.matches(&metadata.vers));
+            .find(|metadata| req.matches(&metadata.vers));
         let metadata = selected
             .or_else(|| self.find_best_version(name, req))
             .ok_or_else(|| VersionConflict {
                 message: format!("No usable version of {name:?} matches {req}"),
-                culprit: dependent.cloned(),
+                culprits: self.find_culprits(name, None, &[(req.clone(), dependent.cloned())]),
                 shared: None
             })?
             .clone();
@@ -640,15 +896,16 @@ impl CargoResolver {
         // remember every range, they are all needed to solve a conflict
         let selected = self.selected
             .entry(key.clone())
-            .or_insert_with(|| SelectedCrate::new(metadata));
-        if !selected.ranges.contains(req) { selected.ranges.push(req.clone()); }
+            .or_insert_with(|| SelectedCrate::new(PackageSource::Cargo, metadata));
+        let range = (req.clone(), dependent.cloned());
+        if !selected.ranges.contains(&range) { selected.ranges.push(range); }
         if selected.metadata.vers != version {
             anyhow::bail!(VersionConflict {
                 message: format!(
                     "Crate {name:?} is needed as {req}, but {} is already selected",
                     selected.metadata.vers
                 ),
-                culprit: dependent.cloned(),
+                culprits: dependent.cloned().into_iter().collect(),
                 shared: Some((key, selected.ranges.clone()))
             });
         }
@@ -720,46 +977,118 @@ impl CargoResolver {
             })
     }
 
-    /// Checks if a version can be selected.  Banned ones cannot, yanked ones only if they are locked.
+    /// Checks if a version can be selected.  Yanked ones can only be if they are locked.
     fn is_usable(&self, entry: &CrateMetadata) -> bool {
         let is_locked = self.lock.checksum(&entry.name, &entry.vers).is_some();
-        (is_locked || !entry.yanked) && !self.banned.contains(&(entry.name.clone(), entry.vers.clone()))
+        (is_locked || !entry.yanked) && self.find_ban(entry).is_none()
+    }
+
+    /// Finds selected versions that a version cannot be used with, `None` if there are none.
+    fn find_ban(&self, entry: &CrateMetadata) -> Option<&BTreeSet<CrateVersion>> {
+        self.banned
+            .get(&(entry.name.clone(), entry.vers.clone()))?
+            .iter()
+            .find(|others| {
+                others.iter().all(|(name, version)| {
+                    self.selected
+                        .get(&(name.clone(), Compat::from(version)))
+                        .is_some_and(|selected| selected.metadata.vers == *version)
+                })
+            })
+    }
+
+    /// Finds every version of a crate that matches all `ranges`, even if it cannot be selected.
+    fn find_matching<'a>(
+        &'a self,
+        name: &str,
+        compat: Option<&'a Compat>,
+        ranges: &'a [DependentRange]
+    ) -> impl Iterator<Item = &'a CrateMetadata> {
+        self.index
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(move |entry| {
+                compat.is_none_or(|compat| Compat::from(&entry.vers) == *compat)
+                    && ranges.iter().all(|(range, _)| range.matches(&entry.vers))
+            })
+    }
+
+    /// Finds the selected versions that leave no usable version of a crate: those that asked for the
+    /// ranges, and those that the matching versions are banned for.
+    fn find_culprits(
+        &self,
+        name: &str,
+        compat: Option<&Compat>,
+        ranges: &[DependentRange]
+    ) -> BTreeSet<CrateVersion> {
+        let dependents = ranges
+            .iter()
+            .filter_map(|(_, dependent)| dependent.as_ref());
+        self.find_matching(name, compat, ranges)
+            .filter_map(|entry| self.find_ban(entry))
+            .flatten()
+            .chain(dependents)
+            .cloned()
+            .collect()
     }
 
     /// Changes which versions are selected to avoid a conflict.  Returns false if that is impossible.
+    ///
+    /// Each call adds a new range or a new set of banned versions, so this cannot go on forever.
     fn avoid_conflict(&mut self, conflict: VersionConflict) -> bool {
-        // prefer a version that matches every range, if there is one and it was not tried yet
-        if let Some((key, ranges)) = conflict.shared {
-            let can_share = self.index
-                .get(&key.0)
-                .into_iter()
-                .flatten()
-                .filter(|entry| Compat::from(&entry.vers) == key.1 && self.is_usable(entry))
-                .any(|entry| ranges.iter().all(|range| range.matches(&entry.vers)));
-            let known = self.shared_ranges.entry(key).or_default();
-            let old_count = known.len();
-            for range in ranges {
-                if !known.contains(&range) { known.push(range); }
+        let mut culprits = conflict.culprits;
+        if let Some((key, mut ranges)) = conflict.shared {
+            let can_share = |ranges: &[DependentRange]| {
+                self.find_matching(&key.0, Some(&key.1), ranges)
+                    .any(|entry| self.is_usable(entry))
+            };
+
+            if can_share(&ranges) {
+                // prefer a version that matches every range, if that was not tried yet
+                let known = self.shared_ranges.entry(key.clone()).or_default();
+                let old_count = known.len();
+                for (range, _) in ranges {
+                    if !known.contains(&range) { known.push(range); }
+                }
+                if known.len() > old_count { return true }
+
+                // the selected version is still wrong for whatever asked for another one
+                let selected = self.selected.get(&key);
+                culprits.extend(selected.map(|selected| (key.0, selected.metadata.vers.clone())));
+            } else {
+                // only blame the earliest ranges that conflict, the others would be changed for nothing
+                for index in (0..ranges.len()).rev() {
+                    let range = ranges.remove(index);
+                    if can_share(&ranges) { ranges.insert(index, range); }
+                }
+                culprits = self.find_culprits(&key.0, Some(&key.1), &ranges);
             }
-            if can_share && known.len() > old_count { return true }
         }
 
-        // otherwise avoid the version that caused it, the ranges may not matter without it
-        let Some(culprit) = conflict.culprit else { return false };
+        // ban the culprits from being used together, the ranges may not matter without one of them
         self.shared_ranges.clear();
-        self.banned.insert(culprit)
+        for culprit in &culprits {
+            let mut others = culprits.clone();
+            others.remove(culprit);
+            self.banned.entry(culprit.clone()).or_default().push(others);
+        }
+        !culprits.is_empty()
     }
 }
 
 impl CrateMetadata {
     /// Gets the features to enable for the feature arguments of the command line.
     ///
+    /// Leaves out features that this package does not have, other packages may have them.
+    ///
     /// # Parameters
     /// * args: Feature arguments the user passed.
     pub fn requested_features(&self, args: &FeatureArgs) -> BTreeSet<String> {
         let mut requested = args.features
             .iter()
-            .cloned()
+            .filter_map(|feature| self.find_feature(feature))
+            .map(str::to_string)
             .collect::<BTreeSet<_>>();
         if !args.no_default_features && self.features.contains_key("default") {
             requested.insert("default".to_string());
@@ -775,6 +1104,19 @@ impl CrateMetadata {
         }
 
         requested
+    }
+
+    /// Finds a feature the user asked for, either as `feature` or as `package/feature`.  Returns its name
+    /// without the package, `None` if this package does not have it.
+    ///
+    /// # Parameters
+    /// * feature: What the user asked for.
+    pub fn find_feature<'a>(&self, feature: &'a str) -> Option<&'a str> {
+        let name = match feature.split_once('/') {
+            Some((package, name)) if package == self.name => name,
+            _ => feature
+        };
+        self.has_feature(name).then_some(name)
     }
 
     /// Finds everything that is enabled by a set of requested features.
@@ -830,8 +1172,9 @@ impl CrateMetadata {
 
 impl SelectedCrate {
     /// Creates a selected crate without any features or dependencies.
-    fn new(metadata: CrateMetadata) -> Self {
+    fn new(source: PackageSource, metadata: CrateMetadata) -> Self {
         Self {
+            source,
             metadata,
             ranges: Vec::new(),
             requested_features: BTreeSet::new(),
@@ -839,9 +1182,38 @@ impl SelectedCrate {
             dependencies: Vec::new()
         }
     }
+
+    /// Gets the dependencies that are used.
+    fn used_dependencies(&self) -> Vec<Dependency> {
+        self.dependencies
+            .iter()
+            .map(|(_, dependency)| dependency.clone())
+            .collect()
+    }
+
+    /// Checks if this is a version of a crate on crates.io.
+    fn is_published(&self, name: &str) -> bool {
+        self.source == PackageSource::Cargo && self.metadata.name == name
+    }
+}
+
+/// Gets the key a package is selected with.
+fn selection_key(package_id: &PackageId) -> (String, Compat) {
+    let compat = match package_id.source() {
+        PackageSource::Cargo => Compat::from(package_id.version()),
+        source => Compat::Source(source.clone())
+    };
+    (package_id.name().clone(), compat)
 }
 
 impl EnabledFeatures {
+    /// Gets the features to enable on a dependency, including those the package's own features add.
+    fn features_of(&self, dep: &CrateDependency) -> Vec<String> {
+        let mut features = dep.features.clone();
+        features.extend(self.dep_features.get(&dep.name).into_iter().flatten().cloned());
+        features
+    }
+
     /// Enables a feature on a dependency, which only matters if the dependency is used.
     fn add_dep_feature(&mut self, dep: &str, feature: &str) {
         self.dep_features
@@ -1090,7 +1462,9 @@ mod tests {
 
         let mut root = entry(Version::new(0, 1, 0), false);
         root.deps = dependencies;
-        resolver.select_crates(&root, &BTreeSet::new()).await?;
+        resolver
+            .select_crates(&root, &BTreeSet::new(), &mut SourceResolvers::new("local://.".into(), &LockFile::default()))
+            .await?;
         let selected = resolver.selected
             .values()
             .map(|selected| (selected.metadata.name.clone(), selected.metadata.vers.to_string()))
@@ -1146,6 +1520,58 @@ mod tests {
             dependency("derive", "=1.0.0", Some("cfg(any())"))?
         ]).await;
         assert!(error.is_err_and(|error| error.to_string().contains("on another target")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conflicts_move_back_as_little_as_possible() -> anyhow::Result<()> {
+        // the same shape as the releases of serde: `core` was split from `main` in 1.3.0, and every
+        // version pins `derive` to its own for a target that is never used
+        let unused = Some("cfg(any())");
+        let mut index = BTreeMap::<&str, Vec<CrateMetadata>>::new();
+        for minor in 0..6 {
+            let version = Version::new(1, minor, 0);
+            let pin = dependency("derive", &format!("={version}"), unused)?;
+            let main = if minor < 3 {
+                vec![dependency("derive", "1", None)?, pin.clone()]
+            } else {
+                vec![dependency("derive", "1", None)?, dependency("core", &format!("={version}"), None)?]
+            };
+            let mut crates = vec![("main", main), ("derive", Vec::new())];
+            if minor >= 3 { crates.push(("core", vec![pin])); }
+
+            // `json` needs `core` since 1.3.0, and limits `main` for other targets since 1.4.0
+            let (name, range) = if minor < 3 { ("main", "1") } else { ("core", "1.3") };
+            let mut json = vec![dependency(name, range, None)?];
+            if minor >= 4 { json.push(dependency("main", "1.3", unused)?); }
+            crates.push(("json", json));
+
+            for (name, deps) in crates {
+                let mut metadata = entry(version.clone(), false);
+                metadata.name = name.to_string();
+                metadata.deps = deps;
+                index.entry(name).or_default().push(metadata);
+            }
+        }
+
+        let mut resolver = CargoResolver::new(reqwest::Client::new(), "local://.".into(), LockFile::default());
+        for (name, entries) in index { resolver.index.insert(name.to_string(), entries); }
+
+        // the second dependency is the same crate with another name
+        let mut old = dependency("main-old", ">=1.0, <1.3", None)?;
+        old.package = Some("main".to_string());
+        let mut root = entry(Version::new(0, 1, 0), false);
+        root.deps = vec![dependency("main", "1", None)?, old, dependency("json", "1", None)?];
+        resolver
+            .select_crates(&root, &BTreeSet::new(), &mut SourceResolvers::new("local://.".into(), &LockFile::default()))
+            .await?;
+
+        // `json` moves back until it works without `core`, `main` stays at the newest allowed version
+        let selected = resolver.selected
+            .values()
+            .map(|selected| (selected.metadata.name.clone(), selected.metadata.vers.to_string()))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(selected, versions(&[("derive", "1.2.0"), ("json", "1.2.0"), ("main", "1.2.0")]));
         Ok(())
     }
 
@@ -1237,6 +1663,87 @@ mod tests {
         assert_eq!(select("1")?, Some(Version::new(1, 1, 0)));
         assert_eq!(select("1.2")?, Some(Version::new(1, 2, 0)));
         assert_eq!(select("1.3")?, None);
+        Ok(())
+    }
+
+    /// Creates a dependency on a local package.
+    fn local_dependency(name: &str, path: &Path) -> anyhow::Result<CrateDependency> {
+        let mut dependency = dependency(name, "*", None)?;
+        dependency.source = PackageSource::Local { path: path.to_path_buf() };
+        Ok(dependency)
+    }
+
+    #[tokio::test]
+    async fn local_packages_share_crates_with_the_rest() -> anyhow::Result<()> {
+        // a local package has the name of a crate, and needs an older version of another
+        let (mut resolver, folder) = offline_resolver("local", SAVED_INDEX)?;
+        let folder = std::fs::canonicalize(folder)?;
+        for (name, dependencies) in [
+            ("main", "derive = { version = \"=1.0.0\", default-features = false, features = [\"x\"] }"),
+            ("other", "main = { path = \"../main\" }\nreal = { version = \"1\", package = \"main\" }")
+        ] {
+            std::fs::create_dir_all(folder.join(name))?;
+            std::fs::write(
+                folder.join(name).join("Cargo.toml"),
+                format!("[package]\nname = {name:?}\nversion = \"1.0.0\"\n[dependencies]\n{dependencies}")
+            )?;
+        }
+        for (name, versions) in [("main", vec![5]), ("derive", vec![0, 1])] {
+            let entries = versions
+                .into_iter()
+                .map(|minor| {
+                    let mut entry = entry(Version::new(1, minor, 0), false);
+                    entry.name = name.to_string();
+                    entry.features = ["default", "x", "y"]
+                        .map(|feature| (feature.to_string(), Vec::new()))
+                        .into();
+                    entry
+                })
+                .collect();
+            resolver.index.insert(name.to_string(), entries);
+        }
+
+        // the root package selects the newest version first
+        let mut root = entry(Version::new(0, 1, 0), false);
+        let mut derive = dependency("derive", "1", None)?;
+        derive.features = vec!["y".to_string()];
+        derive.default_features = false;
+        root.deps = vec![
+            derive,
+            local_dependency("main", &folder.join("main"))?,
+            local_dependency("other", &folder.join("main/../other"))?
+        ];
+        let (_, dependencies) = resolver
+            .select_crates(&root, &BTreeSet::new(), &mut SourceResolvers::new("local://.".into(), &LockFile::default()))
+            .await?;
+
+        // everything uses the version and features that work for all of them
+        let selected = resolver.selected
+            .values()
+            .filter(|selected| selected.source == PackageSource::Cargo)
+            .map(|selected| (selected.metadata.name.as_str(), selected.metadata.vers.to_string()))
+            .collect::<Vec<_>>();
+        assert_eq!(selected, [("derive", "1.0.0".to_string()), ("main", "1.5.0".to_string())]);
+        let (features, _) = resolver.selection(dependencies[0].package())?;
+        assert_eq!(features, BTreeSet::from(["x".to_string(), "y".to_string()]));
+
+        // `other` uses the local `main` and the crate next to each other
+        let (_, other) = resolver.selection(dependencies[2].package())?;
+        let main = other
+            .iter()
+            .map(|dependency| (dependency.name().as_str(), dependency.package().clone()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(&main["main"], dependencies[1].package());
+        assert_eq!(main["real"].source(), &PackageSource::Cargo);
+
+        // only the crates are locked
+        let lock_file = folder.join("ingot.lock");
+        resolver.save_lock(&lock_file, BTreeSet::new())?;
+        let content = std::fs::read_to_string(&lock_file)?;
+        assert_eq!(content.matches("[[package]]").count(), 2);
+        assert!(!content.contains("other"));
+
+        std::fs::remove_dir_all(&folder)?;
         Ok(())
     }
 }

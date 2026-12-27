@@ -1,4 +1,4 @@
-use std::{collections::{BTreeMap, BTreeSet, HashMap}, env, env::consts, ffi::OsString, fs, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, env, env::consts, ffi::OsString, fs, path::{Path, PathBuf}};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -6,7 +6,7 @@ use tokio::process::Command;
 
 use crate::{
     ArtifactRecord, BuildTarget, BuildUnit, CompilerSettings, CrateSource, DependencyKind, Layout,
-    ObservedInputs, OptLevel, DebugInfo, Package, PackageId, PackageSource, PackageType, Project,
+    ObservedInputs, OptLevel, DebugInfo, Package, PackageId, PackageType, Project,
     ScriptOutput, hash_json, read_record, write_record
 };
 
@@ -33,6 +33,7 @@ pub struct Builder {
 /// * link_search: Search paths of this package and all of its dependencies.
 /// * script_env: `DEP_*` variables for the build scripts of direct dependents.
 /// * program_env: Variables of its own build script, `ingot run` sets them for the program too.
+/// * is_new: Whether it was compiled now, so its warnings were shown.
 #[derive(Debug, Clone)]
 pub struct BuiltPackage {
     pub file: PathBuf,
@@ -40,7 +41,8 @@ pub struct BuiltPackage {
     pub crate_folders: BTreeSet<PathBuf>,
     pub link_search: Vec<String>,
     pub script_env: BTreeMap<String, String>,
-    pub program_env: BTreeMap<String, String>
+    pub program_env: BTreeMap<String, String>,
+    pub is_new: bool
 }
 
 /// A build script that ran.
@@ -89,7 +91,9 @@ impl Builder {
         Self { settings, target, layout, built: HashMap::new() }
     }
 
-    /// Builds every dependency of a project, then its root package.
+    /// Builds every dependency of a project, then its roots.
+    ///
+    /// Returns the roots in the order of the project.
     ///
     /// # Parameters
     /// * project: Project to build, must be resolved.
@@ -98,26 +102,52 @@ impl Builder {
     /// * A build script fails.
     /// * A package cannot be compiled.
     /// * The build folders cannot be read or written.
-    pub async fn build(&mut self, project: &Project) -> anyhow::Result<BuiltPackage> {
-        let total = self.build_dependencies(project).await?;
-        self.build_package(project.root(), true, &format!("[{total}/{total}]")).await
+    pub async fn build(&mut self, project: &Project) -> anyhow::Result<Vec<BuiltPackage>> {
+        let (mut current, total) = self.build_dependencies(project).await?;
+        let mut roots = Vec::new();
+        for root in project.roots() {
+            // a library may already be done because another package needs it
+            if let Some(built) = self.find_library(root) {
+                roots.push(built.clone());
+                continue
+            }
+
+            // libraries can be used by other members later, only programs stay on this machine
+            current += 1;
+            let is_program = root.package_type() == PackageType::Bin;
+            roots.push(self.build_package(root, is_program, &format!("[{current}/{total}]")).await?);
+        }
+        Ok(roots)
     }
 
-    /// Builds every dependency of a project, then checks its root package for errors.
+    /// Builds every dependency of a project, then checks its roots for errors.
     ///
-    /// The dependencies are the same files `build` uses.  Nothing is saved for the root package, so
-    /// its warnings are shown every time and the file of an earlier build stays valid.
+    /// The dependencies are the same files `build` uses.  Nothing is saved for the roots, so their
+    /// warnings are shown every time and the files of an earlier build stay valid.
     ///
     /// # Parameters
     /// * project: Project to check, must be resolved.
     ///
     /// # Errors
     /// * A build script fails.
-    /// * A dependency cannot be compiled, or the root package has errors.
+    /// * A dependency cannot be compiled, or a root has errors.
     /// * The build folders cannot be read or written.
     pub async fn check(&mut self, project: &Project) -> anyhow::Result<()> {
-        let total = self.build_dependencies(project).await?;
-        self.check_package(project.root(), &format!("[{total}/{total}]")).await
+        let (mut current, total) = self.build_dependencies(project).await?;
+        for root in project.roots() {
+            // a library that was just compiled already showed its warnings, an older one did not
+            let library = self.find_library(root);
+            if library.is_some_and(|built| built.is_new) { continue }
+            if library.is_none() { current += 1; }
+            self.check_package(root, &format!("[{current}/{total}]")).await?;
+        }
+        Ok(())
+    }
+
+    /// Finds the compiled library of a root, if another package needed it.
+    fn find_library(&self, root: &Package) -> Option<&BuiltPackage> {
+        if root.package_type() == PackageType::Bin { return None }
+        self.built.get(root.id())
     }
 
     /// Prepares the program of a built package to be started like `cargo run` does.
@@ -150,8 +180,9 @@ impl Builder {
         Ok(program)
     }
 
-    /// Builds every dependency of a project, returns the number of packages including the root.
-    async fn build_dependencies(&mut self, project: &Project) -> anyhow::Result<usize> {
+    /// Builds every dependency of a project, returns how many there are and that number including the
+    /// remaining roots.
+    async fn build_dependencies(&mut self, project: &Project) -> anyhow::Result<(usize, usize)> {
         // make sure every output directory exists, rustc does not create them
         for folder in [self.layout.intermediates(), self.layout.artifacts(), self.layout.outputs()] {
             fs::create_dir_all(folder).with_context(|| format!("Failed to create {folder:?}"))?;
@@ -159,13 +190,22 @@ impl Builder {
 
         // build each package after its own dependencies
         let order = project.build_order()?;
-        let total = order.len() + 1;
+        let count = order.len();
+        let libraries = order
+            .iter()
+            .map(|package| package.id())
+            .collect::<HashSet<_>>();
+        let remaining = project.roots()
+            .iter()
+            .filter(|root| root.package_type() == PackageType::Bin || !libraries.contains(root.id()))
+            .count();
+        let total = count + remaining;
         for (i, package) in order.into_iter().enumerate() {
             let built = self.build_package(package, false, &format!("[{}/{total}]", i + 1)).await?;
             self.built.insert(package.id().clone(), built);
         }
 
-        Ok(total)
+        Ok((count, total))
     }
 
     /// Runs the build script of a package and compiles it, unless both are up to date.
@@ -185,7 +225,7 @@ impl Builder {
 
         // compile the package
         let source = main_crate(package, is_root);
-        let (file, record) = self
+        let (file, record, is_new) = self
             .compile(package, source, &dependencies, script.as_ref(), &link_search, progress)
             .await?;
 
@@ -205,10 +245,10 @@ impl Builder {
         crate_folders.extend(file.parent().map(Path::to_path_buf));
 
         let program_env = script.as_ref().map(ScriptRun::env).unwrap_or_default();
-        Ok(BuiltPackage { file, id: record.id, crate_folders, link_search, script_env, program_env })
+        Ok(BuiltPackage { file, id: record.id, crate_folders, link_search, script_env, program_env, is_new })
     }
 
-    /// Runs the build script of the root package and checks it for errors, without saving a file.
+    /// Runs the build script of a root and checks it for errors, without saving a file.
     async fn check_package(&self, package: &Package, progress: &str) -> anyhow::Result<()> {
         let script = match package.build_script() {
             Some(path) => Some(self.run_script(package, path, true, progress).await?),
@@ -235,7 +275,8 @@ impl Builder {
         Ok(())
     }
 
-    /// Compiles a crate of a package, or finds the file of an earlier build.
+    /// Compiles a crate of a package, or finds the file of an earlier build.  Also returns whether it was
+    /// compiled.
     async fn compile(
         &self,
         package: &Package,
@@ -244,7 +285,7 @@ impl Builder {
         script: Option<&ScriptRun>,
         link_search: &[String],
         progress: &str
-    ) -> anyhow::Result<(PathBuf, ArtifactRecord)> {
+    ) -> anyhow::Result<(PathBuf, ArtifactRecord, bool)> {
         // hash everything that is known before compiling
         let mut dependency_ids = dependencies
             .iter()
@@ -289,7 +330,7 @@ impl Builder {
         let record = read_record::<ArtifactRecord>(&record_file)
             .filter(|record| record.key == key && file.exists());
         if let Some(record) = record && record.observed.is_current(package.root_dir())? {
-            return Ok((file, record))
+            return Ok((file, record, false))
         }
 
         // compile next to the other intermediates, so an unfinished file is never reused
@@ -321,10 +362,9 @@ impl Builder {
         anyhow::ensure!(status.success(), "Failed to compile {:?}, rustc {status}", package.name());
 
         // find the inputs that only rustc knows about
-        let is_local = is_local(package);
         let dep_info_content = fs::read_to_string(&dep_info).context("Failed to read dep-info")?;
         fs::remove_file(&dep_info).context("Failed to remove dep-info")?;
-        let observed = parse_dep_info(&dep_info_content, package.root_dir(), &env, script, is_local)?;
+        let observed = parse_dep_info(&dep_info_content, package.root_dir(), &env, script, package.is_local())?;
 
         // check for paths of this machine, then move the finished file into place
         let bytes = fs::read(&temp_file).with_context(|| format!("Failed to read {temp_file:?}"))?;
@@ -343,7 +383,7 @@ impl Builder {
             move_unit(&temp, &folder)?;
         }
 
-        Ok((file, record))
+        Ok((file, record, true))
     }
 
     /// Creates the rustc command for a crate, without what it emits.  Also returns its variables.
@@ -380,6 +420,10 @@ impl Builder {
         if !source.is_root {
             // hide the location of this machine, the most specific folder has to come last
             let name = format!("/ingot/{}-{}", package.name(), package.id().version());
+            if package.is_local() {
+                // the user has to find these files, so messages keep the real location
+                command.arg("--remap-path-scope=object");
+            }
             command.arg(format!("--remap-path-prefix={}={name}", package.root_dir().display()));
             if let Some(script) = script {
                 command.arg(format!("--remap-path-prefix={}={name}/out", script.out_dir.display()));
@@ -406,7 +450,7 @@ impl Builder {
             path,
             is_root: false
         };
-        let (binary, record) = self
+        let (binary, record, _) = self
             .compile(package, source, &dependencies, None, &link_search, progress)
             .await?;
 
@@ -423,7 +467,7 @@ impl Builder {
         // reuse the last output if nothing the script asked to track changed
         let record = read_record::<ScriptRecord>(&record_file).filter(|_| out_dir.exists());
         if let Some(record) = record && record.observed.is_current(package.root_dir())? {
-            if is_root { show_warnings(&record.output); }
+            if package.is_local() { show_warnings(&record.output); }
             return Ok(ScriptRun { output: record.output, digest: record.digest, out_dir })
         }
 
@@ -459,8 +503,8 @@ impl Builder {
         let output = ScriptOutput::parse(&stdout, &out_dir)
             .with_context(|| format!("Failed to read the build script of {:?}", package.name()))?;
 
-        // show messages, warnings of dependencies are hidden like their lints are
-        if is_root { show_warnings(&output); }
+        // show messages, warnings of published packages are hidden like their lints are
+        if package.is_local() { show_warnings(&output); }
         for error in &output.errors { eprintln!("error: {error}"); }
         if !result.status.success() || !output.errors.is_empty() {
             eprint!("{}", String::from_utf8_lossy(&result.stderr));
@@ -468,7 +512,7 @@ impl Builder {
         }
 
         // save what the script did
-        let observed = output.observed_inputs(package.root_dir(), is_local(package))?;
+        let observed = output.observed_inputs(package.root_dir(), package.is_local())?;
         let digest = output.digest(&out_dir)?;
         let record = ScriptRecord { observed, digest, output };
         write_record(&record_file, &record)?;
@@ -534,11 +578,6 @@ impl Builder {
         }
         env
     }
-}
-
-/// Checks if the files of a package can change, published ones cannot.
-fn is_local(package: &Package) -> bool {
-    matches!(package.id().source(), PackageSource::Local { .. })
 }
 
 /// Gets the crate of a package that is not its build script.
@@ -646,6 +685,10 @@ fn parse_dep_info(
         if let Some(variable) = line.strip_prefix("# env-dep:") {
             let name = variable.split_once('=').map_or(variable, |(name, _)| name);
             if !known_env.contains_key(name) { observed.add_env(name); }
+
+            // the key has no location, since most files are the same in every folder
+            let is_location = ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"].contains(&name);
+            if is_local && is_location { observed.root = Some(root.to_path_buf()); }
             continue
         }
 
@@ -703,7 +746,7 @@ mod tests {
     use semver::Version;
 
     use super::*;
-    use crate::Dependency;
+    use crate::{Dependency, PackageSource};
 
     /// Creates a local package from a folder, with a build script if the folder has one.
     fn package(
