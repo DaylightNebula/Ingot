@@ -1,21 +1,26 @@
-use std::{collections::{HashMap, HashSet}, path::Path};
+use std::{collections::{BTreeSet, HashMap, HashSet}};
 
 use anyhow::Context;
 use getset::Getters;
 
-use crate::{FeatureArgs, LoadedManifest, Package, PackageArgs, PackageId, PackageType, PackageResolver, Workspace};
+use crate::{
+    DependencyKind, FeatureArgs, Goal, LoadedManifest, Package, PackageArgs, PackageId, PackageResolver, RootPackage, Target,
+    TargetKind, TargetRequest, Workspace
+};
 
 /// The packages that are built, and everything they need.
 ///
 /// Fields:
-/// * roots: Packages the user asked for.  A program is only listed here, a library can also be in
-///   `packages` if another package needs it.
+/// * roots: Packages the user asked for.  They are also in `packages` if another crate needs their library,
+///   which includes their own programs and tests.
+/// * goals: Crates of these packages to compile.
 /// * unresolved: Dependencies that still have to be loaded.
 /// * packages: Every dependency that is loaded.
 #[derive(Debug, Getters)]
 pub struct Project {
     #[getset(get = "pub")]
     roots: Vec<Package>,
+    goals: Vec<Goal>,
     #[getset(get = "pub")]
     unresolved: HashSet<PackageId>,
     #[getset(get = "pub")]
@@ -26,16 +31,26 @@ impl Project {
     /// Creates a project that has not loaded any dependency yet.
     ///
     /// # Parameters
-    /// * roots: Packages to build.
-    pub fn new(roots: Vec<Package>) -> Self {
-        let unresolved = roots
+    /// * roots: Packages the user chose, those without a goal are left out.
+    /// * goals: Crates of these packages to compile.
+    pub fn new(mut roots: Vec<Package>, goals: Vec<Goal>) -> Self {
+        roots.retain(|root| goals.iter().any(|goal| goal.package == *root.id()));
+        let mut unresolved = roots
             .iter()
             .flat_map(Package::dependencies)
             .map(|dependency| dependency.package().clone())
-            .collect();
+            .collect::<HashSet<_>>();
+
+        // the library is a dependency of every other crate in its package
+        let libraries = roots
+            .iter()
+            .filter(|root| needs_library(root, &goals))
+            .map(|root| root.id().clone());
+        unresolved.extend(libraries);
 
         Self {
             roots,
+            goals,
             unresolved,
             packages: HashMap::default()
         }
@@ -51,10 +66,12 @@ impl Project {
     /// * workspace: Workspace of the packages.
     /// * packages: Which members to use.
     /// * features: Features of these members to enable.
+    /// * targets: Which of their crates to compile.
     /// * resolver: Selects the crates, needed again to resolve the project.
     ///
     /// # Errors
-    /// * A chosen package does not exist, or has neither a `src/main.rs` nor a library.
+    /// * A chosen package does not exist, or has no crates.
+    /// * The crates cannot be chosen, see `TargetRequest::choose`.
     /// * None of the chosen packages has a requested feature.
     /// * A dependency uses a custom repository, these are not supported yet.
     /// * No set of crate versions and features satisfies the dependencies.
@@ -62,6 +79,7 @@ impl Project {
         workspace: &Workspace,
         packages: &PackageArgs,
         features: &FeatureArgs,
+        targets: &TargetRequest,
         resolver: &mut PackageResolver
     ) -> anyhow::Result<Project> {
         // choose the packages and their features
@@ -93,40 +111,27 @@ impl Project {
         let members = if workspace.is_shared() { &members } else { &requested };
 
         // reduce that to what the chosen packages need
-        let ids = resolver.select(members, &requested).await?;
+        let ids = resolver.select(members, &requested, targets.uses_dev()).await?;
         let mut roots = Vec::new();
-        for (id, (folder, member)) in ids.iter().zip(chosen) {
-            let root = create_root(id, folder, member, workspace.is_shared(), resolver)
-                .await
+        for (id, (_, member)) in ids.iter().zip(chosen) {
+            let root = create_root(id, member, resolver)
                 .with_context(|| format!("Failed to load package {:?}", id.name()))?;
             roots.push(root);
         }
-        Ok(Self::new(roots))
+
+        let goals = targets.choose(&roots)?;
+        let roots = roots
+            .into_iter()
+            .map(|root| root.package)
+            .collect();
+        Ok(Self::new(roots, goals))
     }
 
-    /// Reduces the project to its only program, must be called before it is resolved.
-    ///
-    /// # Errors
-    /// * There is no program, or more than one.
-    pub fn select_program(self) -> anyhow::Result<Self> {
-        let names = |roots: &[Package]| {
-            roots
-                .iter()
-                .map(|root| root.name().clone())
-                .collect::<Vec<_>>()
-        };
-        let all = names(&self.roots);
-        let programs = self.roots
-            .into_iter()
-            .filter(|root| root.package_type() == PackageType::Bin)
-            .collect::<Vec<_>>();
-        anyhow::ensure!(!programs.is_empty(), "Cannot run {all:?}, a program needs a src/main.rs");
-        anyhow::ensure!(
-            programs.len() == 1,
-            "Cannot choose which program to run, select one of {:?} with --package",
-            names(&programs)
-        );
-        Ok(Self::new(programs))
+    /// Lists the crates to compile, each with its package.
+    pub fn goals(&self) -> impl Iterator<Item = (&Package, &Goal)> {
+        self.goals
+            .iter()
+            .filter_map(|goal| Some((self.roots.iter().find(|root| *root.id() == goal.package)?, goal)))
     }
 
     pub fn is_fully_resolved(&self) -> bool {
@@ -142,7 +147,7 @@ impl Project {
         // dependencies that are not renamed use the crate name of their package
         let crate_names = self.packages
             .iter()
-            .map(|(id, package)| (id.clone(), package.crate_name().clone()))
+            .filter_map(|(id, package)| Some((id.clone(), package.library().as_ref().map(Target::crate_name)?)))
             .collect::<HashMap<_, _>>();
         for package in self.packages.values_mut().chain(&mut self.roots) {
             for dependency in package.dependencies_mut() {
@@ -181,73 +186,63 @@ impl Project {
 
     /// Lists every package the roots need, each one after its own dependencies.
     ///
-    /// Leaves out the roots, unless another package needs them as a library.
+    /// Leaves out the roots, unless something needs their library.
     ///
     /// # Errors
     /// * A dependency is not resolved yet, see `resolve_project`.
     pub fn build_order(&self) -> anyhow::Result<Vec<&Package>> {
         let mut visited = HashSet::new();
         let mut order = Vec::new();
-        for root in &self.roots { self.add_dependencies(root, &mut visited, &mut order)?; }
+        for root in &self.roots {
+            for dependency in root.dependencies() {
+                self.add_package(dependency.package(), &mut visited, &mut order)?;
+            }
+            if needs_library(root, &self.goals) { self.add_package(root.id(), &mut visited, &mut order)?; }
+        }
         Ok(order)
     }
 
-    /// Adds the dependencies of a package to the build order, starting with the deepest ones.
-    fn add_dependencies<'a>(
+    /// Adds a package to the build order, after everything it needs.  Its tests are never needed.
+    fn add_package<'a>(
         &'a self,
-        package: &'a Package,
+        id: &'a PackageId,
         visited: &mut HashSet<&'a PackageId>,
         order: &mut Vec<&'a Package>
     ) -> anyhow::Result<()> {
+        if !visited.insert(id) { return Ok(()) }
+        let package = self.packages
+            .get(id)
+            .with_context(|| format!("Dependency {:?} is not resolved", id.name()))?;
         for dependency in package.dependencies() {
-            if !visited.insert(dependency.package()) { continue }
-
-            let package = self.packages
-                .get(dependency.package())
-                .with_context(|| format!("Dependency {:?} is not resolved", dependency.name()))?;
-            self.add_dependencies(package, visited, order)?;
-            order.push(package);
+            if dependency.kind() == DependencyKind::Dev { continue }
+            self.add_package(dependency.package(), visited, order)?;
         }
-
+        order.push(package);
         Ok(())
     }
 }
 
-/// Loads a package the user asked for, as a program if it has a `src/main.rs`.
-async fn create_root(
-    id: &PackageId,
-    folder: &Path,
-    member: &LoadedManifest,
-    is_shared: bool,
-    resolver: &mut PackageResolver
-) -> anyhow::Result<Package> {
-    // todo get package type from config for libs that are not in a workspace
-    let main_root = folder.join("src/main.rs");
-    let lib_root = folder.join("src/lib.rs");
-    let (root_path, package_type) =
-        if main_root.is_file() { (main_root, PackageType::Bin) }
-        else if is_shared {
-            // other members can depend on this library, so it has to be exactly the same package
-            return resolver.resolve(id).await
-        }
-        else if lib_root.is_file() { (lib_root, PackageType::Lib) }
-        else { anyhow::bail!("Failed to find lib.rs or main.rs file") };
+/// Checks if the goals of a package link its library.  The tests of a library are compiled into it.
+fn needs_library(root: &Package, goals: &[Goal]) -> bool {
+    root.library().is_some() && goals
+        .iter()
+        .any(|goal| goal.package == *root.id() && goal.target.kind != TargetKind::Lib)
+}
 
-    let (features, dependencies) = resolver.selection(id)?;
-    let (name, manifest) = (id.name(), member.config.package().manifest());
-    Ok(Package::new(
-        id.clone(),
-        name.clone(),
-        name.replace('-', "_"),
-        manifest.edition,
-        package_type,
-        folder.to_path_buf(),
-        root_path,
-        manifest.build_script(folder),
-        manifest.links.clone(),
-        member.content_hash.clone(),
-        dependencies,
-        features.into_iter().collect(),
-        manifest.cargo_env(name, id.version(), folder)
-    ))
+/// Loads a package the user asked for, with what is needed to choose its crates.
+fn create_root(id: &PackageId, member: &LoadedManifest, resolver: &PackageResolver) -> anyhow::Result<RootPackage> {
+    let package = resolver.resolve_root(id)?;
+
+    // crates can also need a feature of a dependency
+    let mut features = package.features()
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for dependency in package.dependencies() {
+        let (enabled, _) = resolver.selection(dependency.package())?;
+        features.extend(enabled.into_iter().map(|feature| format!("{}/{feature}", dependency.name())));
+    }
+
+    let default_run = member.config.package().default_run().clone();
+    Ok(RootPackage { package, features, default_run })
 }

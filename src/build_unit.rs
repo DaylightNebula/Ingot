@@ -1,24 +1,34 @@
-use std::{collections::BTreeMap, env, fs, path::{Path, PathBuf}};
+use std::{collections::BTreeMap, env, fs, path::{Path, PathBuf}, time::SystemTime};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{CompilerSettings, Edition, PackageType};
+use crate::{CompilerSettings, Edition, PackageType, TargetKind, canonicalize, is_expected, unique_name};
 
-/// Version of the key and record formats, raise it whenever either of them changes.
-const FORMAT_VERSION: u32 = 1;
+/// Version of the key and record formats.  Raise it whenever either of them or the arguments for rustc
+/// change, since every project of the user shares these files.
+const FORMAT_VERSION: u32 = 3;
+
+/// Variables that rustc and the linker read without reporting it.
+const COMPILER_VARIABLES: [&str; 3] = ["MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "RUSTC_BOOTSTRAP"];
 
 /// Everything that is known to affect a compiled file before rustc runs.
 ///
 /// Fields:
 /// * rustc: Full output of `rustc -vV`, includes the commit and host.
-/// * deployment_target: Value of `MACOSX_DEPLOYMENT_TARGET`, which rustc reads without reporting it.
+/// * environment: Variables that affect every crate, see `compiler_environment`.
 /// * name: Name of the package.
 /// * version: Version of the package.
 /// * source: Checksum of a published package, or a hash of the manifest of a local one.
 /// * crate_name: Name of the crate that is compiled.
 /// * crate_type: Kind of file that is compiled, build scripts are a `Bin`.
+/// * kind: What the crate is for.
+/// * target: Name of the crate or program in the manifest, can have hyphens.
+/// * path: Root source file, relative to the package.
+/// * is_test: Whether the tests of the crate are compiled.
+/// * harness: Whether rustc adds a `main` that runs the tests.
+/// * target_env: Variables that only this kind of crate has, these can have paths of the project.
 /// * edition: Rust edition of the crate.
 /// * features: Enabled features, sorted.
 /// * settings: Compiler settings.
@@ -27,12 +37,18 @@ const FORMAT_VERSION: u32 = 1;
 #[derive(Debug, Serialize)]
 pub struct BuildUnit<'a> {
     pub rustc: &'a str,
-    pub deployment_target: Option<String>,
+    pub environment: BTreeMap<&'a str, Option<String>>,
     pub name: &'a str,
     pub version: String,
     pub source: &'a str,
     pub crate_name: &'a str,
     pub crate_type: PackageType,
+    pub kind: TargetKind,
+    pub target: &'a str,
+    pub path: String,
+    pub is_test: bool,
+    pub harness: bool,
+    pub target_env: BTreeMap<String, String>,
     pub edition: Edition,
     pub features: &'a [String],
     pub settings: &'a CompilerSettings,
@@ -46,30 +62,64 @@ impl BuildUnit<'_> {
     /// # Errors
     /// * The unit cannot be serialized.
     pub fn key(&self) -> anyhow::Result<String> { hash_json(&(FORMAT_VERSION, self)) }
+
+    /// Hashes only what stays the same if a crate or one of its dependencies changes.  Results with the
+    /// same slot replace each other, so only the last ones are kept.
+    ///
+    /// # Errors
+    /// * The unit cannot be serialized.
+    pub fn slot(&self) -> anyhow::Result<String> {
+        let target = (self.kind, self.target, self.is_test);
+        hash_json(&(self.crate_name, self.crate_type, target, self.features, self.settings))
+    }
+}
+
+/// Reads the variables that affect every compiled file.
+pub fn compiler_environment() -> BTreeMap<&'static str, Option<String>> {
+    COMPILER_VARIABLES
+        .into_iter()
+        .map(|name| (name, env::var(name).ok()))
+        .collect()
 }
 
 /// Inputs that are only known after rustc or a build script ran, with the values they had.
 ///
 /// Fields:
-/// * env: Environment variables that were read, `None` if they were not set.
+/// * env: Hash of every environment variable that was read, `None` if it was not set.  The values can
+///   be secret, so they are never saved.
 /// * files: Hash of every file or folder that was read, `None` if it did not exist.
 /// * root: Folder of the package, `None` if its location was not used.
+/// * out_dir: Output folder of the build script, `None` if its location was not used.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedInputs {
     pub env: BTreeMap<String, Option<String>>,
     pub files: BTreeMap<String, Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root: Option<PathBuf>
+    pub root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_dir: Option<PathBuf>
 }
 
 impl ObservedInputs {
-    /// Saves the current value of an environment variable.
+    /// Saves the hash of the current value of an environment variable.
     ///
     /// # Parameters
     /// * name: Name of the variable.
     pub fn add_env(&mut self, name: &str) {
-        self.env.insert(name.to_string(), env::var(name).ok());
+        let value = env::var_os(name).map(|value| hash_bytes(value.as_encoded_bytes()));
+        self.env.insert(name.to_string(), value);
     }
+
+    /// Checks if a variable was set that shared results must not depend on.
+    pub fn has_private_env(&self) -> bool {
+        self.env.iter().any(|(name, value)| value.is_some() && !is_expected(name))
+    }
+
+    /// Checks if one of some variables was read.
+    ///
+    /// # Parameters
+    /// * names: Names of the variables.
+    pub fn has_any_env(&self, names: &[String]) -> bool { names.iter().any(|name| self.env.contains_key(name)) }
 
     /// Saves the current hash of a file or folder.
     ///
@@ -80,9 +130,30 @@ impl ObservedInputs {
     /// # Errors
     /// * The path exists but cannot be read.
     pub fn add_file(&mut self, root: &Path, path: &str) -> anyhow::Result<()> {
-        // an empty path is the whole package, which also contains files that are not part of it
-        let hash = hash_path(&root.join(path), path.is_empty())?;
-        self.files.insert(path.to_string(), hash);
+        // the folder of the whole package also contains files that are not part of it
+        let file = root.join(path);
+        let is_package = path.is_empty() || canonicalize(&file) == canonicalize(root);
+        self.files.insert(path.to_string(), hash_path(&file, is_package)?);
+        Ok(())
+    }
+
+    /// Saves the current hash of a file or folder that was read since `start`.
+    ///
+    /// If it changed after that, nobody knows which content was read.  It is saved so that the result is
+    /// never used again.
+    ///
+    /// # Parameters
+    /// * root: Folder that relative paths start at.
+    /// * path: File or folder, relative to `root` or absolute.
+    /// * start: When something started to read it.
+    ///
+    /// # Errors
+    /// * The path exists but cannot be read.
+    pub fn add_read_file(&mut self, root: &Path, path: &str, start: SystemTime) -> anyhow::Result<()> {
+        self.add_file(root, path)?;
+        if is_changed_since(&root.join(path), start) {
+            self.files.insert(path.to_string(), Some(format!("changed-{}", unique_name())));
+        }
         Ok(())
     }
 
@@ -90,14 +161,16 @@ impl ObservedInputs {
     ///
     /// # Parameters
     /// * root: Folder that relative paths start at.
+    /// * out_dir: Output folder of the build script, if there is one.
     ///
     /// # Errors
     /// * A file exists but cannot be read.
-    pub fn is_current(&self, root: &Path) -> anyhow::Result<bool> {
+    pub fn is_current(&self, root: &Path, out_dir: Option<&Path>) -> anyhow::Result<bool> {
         let mut current = Self::default();
         for name in self.env.keys() { current.add_env(name); }
         for path in self.files.keys() { current.add_file(root, path)?; }
         if self.root.is_some() { current.root = Some(root.to_path_buf()); }
+        if self.out_dir.is_some() { current.out_dir = out_dir.map(Path::to_path_buf); }
         Ok(current == *self)
     }
 }
@@ -106,12 +179,15 @@ impl ObservedInputs {
 ///
 /// Fields:
 /// * key: Key of the unit that was compiled, the root package has no key in its file name.
-/// * id: Hash of the key and the observed inputs, dependents use it in their own key.
+/// * slot: Same for all files that replace each other, see `BuildUnit::slot`.
+/// * id: Hash of the key, the observed inputs and the file.  Dependents use it in their own key, so they
+///   are never combined with another file than the one they were compiled with.
 /// * observed: Inputs that were found while compiling.
 /// * portable: Whether the file is free of paths of this machine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtifactRecord {
     pub key: String,
+    pub slot: String,
     pub id: String,
     pub observed: ObservedInputs,
     pub portable: bool
@@ -122,13 +198,22 @@ impl ArtifactRecord {
     ///
     /// # Parameters
     /// * key: Key of the unit that was compiled.
+    /// * slot: Slot of the unit.
     /// * observed: Inputs that were found while compiling.
+    /// * content: The compiled file.
     /// * portable: Whether the file is free of paths of this machine.
     ///
     /// # Errors
     /// * The inputs cannot be serialized.
-    pub fn new(key: &str, observed: ObservedInputs, portable: bool) -> anyhow::Result<Self> {
-        Ok(Self { key: key.to_string(), id: hash_json(&(key, &observed))?, observed, portable })
+    pub fn new(
+        key: &str,
+        slot: &str,
+        observed: ObservedInputs,
+        content: &[u8],
+        portable: bool
+    ) -> anyhow::Result<Self> {
+        let id = hash_json(&(key, &observed, hash_bytes(content)))?;
+        Ok(Self { key: key.to_string(), slot: slot.to_string(), id, observed, portable })
     }
 }
 
@@ -182,6 +267,18 @@ pub fn hash_path(path: &Path, is_package: bool) -> anyhow::Result<Option<String>
     Ok(Some(hash_json(&entries)?))
 }
 
+/// Checks if a file, or anything below a folder, changed since a moment.
+fn is_changed_since(path: &Path, start: SystemTime) -> bool {
+    let is_changed = fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|modified| modified >= start);
+    is_changed || fs::read_dir(path).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| is_changed_since(&entry.path(), start))
+    })
+}
+
 /// Reads a JSON record, returns `None` if it is missing or cannot be used.
 ///
 /// # Parameters
@@ -211,12 +308,18 @@ mod tests {
     fn unit(settings: &CompilerSettings) -> BuildUnit<'_> {
         BuildUnit {
             rustc: "rustc 1.0.0",
-            deployment_target: None,
+            environment: BTreeMap::new(),
             name: "a",
             version: "1.0.0".to_string(),
             source: "checksum",
             crate_name: "a",
             crate_type: PackageType::Lib,
+            kind: TargetKind::Lib,
+            target: "a",
+            path: "src/lib.rs".to_string(),
+            is_test: false,
+            harness: true,
+            target_env: BTreeMap::new(),
             edition: Edition::E2021,
             features: &[],
             settings,
@@ -235,10 +338,16 @@ mod tests {
         // change one input at a time
         let changed = [
             BuildUnit { rustc: "rustc 1.0.1", ..unit(&settings) },
-            BuildUnit { deployment_target: Some("15.0".to_string()), ..unit(&settings) },
+            BuildUnit { environment: BTreeMap::from([("SDKROOT", None)]), ..unit(&settings) },
             BuildUnit { version: "1.0.1".to_string(), ..unit(&settings) },
             BuildUnit { source: "other", ..unit(&settings) },
             BuildUnit { crate_type: PackageType::ProcMacro, ..unit(&settings) },
+            BuildUnit { kind: TargetKind::Example, ..unit(&settings) },
+            BuildUnit { target: "a-b", ..unit(&settings) },
+            BuildUnit { path: "src/other.rs".to_string(), ..unit(&settings) },
+            BuildUnit { is_test: true, ..unit(&settings) },
+            BuildUnit { harness: false, ..unit(&settings) },
+            BuildUnit { target_env: BTreeMap::from([("A".to_string(), "1".to_string())]), ..unit(&settings) },
             BuildUnit { edition: Edition::E2024, ..unit(&settings) },
             BuildUnit { features: &features, ..unit(&settings) },
             BuildUnit { dependencies: vec![("b".to_string(), "id2".to_string())], ..unit(&settings) },
@@ -269,16 +378,16 @@ mod tests {
         // writing the same content again or building does not count as a change
         fs::write(root.join("a.txt"), "1")?;
         fs::write(root.join("target/file"), "1")?;
-        assert!(observed.is_current(&root)?);
-        assert!(package.is_current(&root)?);
+        assert!(observed.is_current(&root, None)?);
+        assert!(package.is_current(&root, None)?);
 
         // a file that did not exist before does
         fs::write(root.join("missing.txt"), "")?;
-        assert!(!observed.is_current(&root)?);
-        assert!(!package.is_current(&root)?);
+        assert!(!observed.is_current(&root, None)?);
+        assert!(!package.is_current(&root, None)?);
         fs::remove_file(root.join("missing.txt"))?;
         fs::write(root.join("a.txt"), "2")?;
-        assert!(!observed.is_current(&root)?);
+        assert!(!observed.is_current(&root, None)?);
 
         fs::remove_dir_all(&root)?;
         Ok(())
@@ -287,10 +396,45 @@ mod tests {
     #[test]
     fn record_id_depends_on_observed_inputs() -> anyhow::Result<()> {
         let mut observed = ObservedInputs::default();
-        let first = ArtifactRecord::new("key", observed.clone(), true)?;
+        let create = |observed: &ObservedInputs, content: &str| {
+            ArtifactRecord::new("key", "slot", observed.clone(), content.as_bytes(), true)
+        };
+        let first = create(&observed, "")?;
+        assert_ne!(first.id, create(&observed, "other")?.id);
         observed.env.insert("A".to_string(), Some("1".to_string()));
-        let second = ArtifactRecord::new("key", observed, true)?;
-        assert_ne!(first.id, second.id);
+        assert_ne!(first.id, create(&observed, "")?.id);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_changes_while_it_is_read_is_never_current() -> anyhow::Result<()> {
+        let root = env::temp_dir().join(format!("ingot-changed-{}", std::process::id()));
+        fs::create_dir_all(root.join("folder"))?;
+        fs::write(root.join("folder/file"), "1")?;
+        let before = SystemTime::UNIX_EPOCH;
+        let after = SystemTime::now() + std::time::Duration::from_secs(60);
+        for path in ["folder/file", "folder"] {
+            let mut observed = ObservedInputs::default();
+            observed.add_read_file(&root, path, after)?;
+            assert!(observed.is_current(&root, None)?);
+            observed.add_read_file(&root, path, before)?;
+            assert!(!observed.is_current(&root, None)?);
+        }
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn values_of_variables_are_not_saved() -> anyhow::Result<()> {
+        let mut observed = ObservedInputs::default();
+        observed.add_env("PATH");
+        assert!(!observed.has_private_env());
+        assert!(!serde_json::to_string(&observed)?.contains(&env::var("PATH")?));
+        observed.env.insert("OTHER".to_string(), None);
+        assert!(!observed.has_private_env());
+        observed.env.insert("OTHER".to_string(), Some(String::new()));
+        assert!(observed.has_private_env());
         Ok(())
     }
 }

@@ -1,11 +1,11 @@
 use std::{collections::HashMap, fs, path::{Path, PathBuf}};
 
 use anyhow::Context;
-use getset::Getters;
+use getset::{CopyGetters, Getters};
 use semver::VersionReq;
 use serde::{Serialize, Deserialize, de::DeserializeOwned};
 
-use crate::{CrateDependency, CrateMetadata, GitReference, ManifestLib, ManifestPackage, PackageSource, WorkspaceRoot, hash_json, hide_credentials};
+use crate::{CrateDependency, CrateMetadata, GitReference, ManifestLib, ManifestPackage, ManifestTarget, PackageSource, WorkspaceRoot, hash_json, hide_credentials};
 
 /// The sections of a manifest that list dependencies.
 const DEPENDENCY_SECTIONS: [&str; 3] = ["dependencies", "build-dependencies", "dev-dependencies"];
@@ -14,7 +14,11 @@ const DEPENDENCY_SECTIONS: [&str; 3] = ["dependencies", "build-dependencies", "d
 ///
 /// Fields:
 /// * package: General information about the package.
-/// * lib: Settings of its library.
+/// * lib: Settings of its library, if there are any.
+/// * bins: Settings of its programs.
+/// * examples: Settings of its examples.
+/// * tests: Settings of its integration tests.
+/// * benches: Settings of its benchmarks.
 /// * repositories: Custom repositories by name.
 /// * dependencies: Dependencies of the package itself.
 /// * build_dependencies: Dependencies of its build script.
@@ -27,7 +31,19 @@ pub struct Config {
     package: PackageConfig,
     #[getset(get = "pub")]
     #[serde(default)]
-    lib: ManifestLib,
+    lib: Option<ManifestLib>,
+    #[getset(get = "pub")]
+    #[serde(default, rename = "bin")]
+    bins: Vec<ManifestTarget>,
+    #[getset(get = "pub")]
+    #[serde(default, rename = "example")]
+    examples: Vec<ManifestTarget>,
+    #[getset(get = "pub")]
+    #[serde(default, rename = "test")]
+    tests: Vec<ManifestTarget>,
+    #[getset(get = "pub")]
+    #[serde(default, rename = "bench")]
+    benches: Vec<ManifestTarget>,
     #[getset(get = "pub")]
     #[serde(default)]
     repositories: HashMap<String, RepositoryConfig>,
@@ -96,6 +112,7 @@ impl Config {
     ///
     /// # Errors
     /// * A dependency uses a custom repository, these are not supported yet.
+    /// * A dependency has both the name and the url of a registry.
     pub fn to_crate_metadata(&self, root: &Path) -> anyhow::Result<CrateMetadata> {
         // list every dependency section with its kind and target
         let mut sections = vec![
@@ -163,14 +180,39 @@ pub struct TargetConfig {
 /// Fields:
 /// * name: Name of the package.
 /// * version: Version of the package, 0.0.0 if there is none.
+/// * default_run: Program to run if the user does not choose one.
+/// * autolib: Whether a `src/lib.rs` is the library without a `[lib]` section.
+/// * autobins: Whether files in `src/bin` are programs without a section, like the next ones this is
+///   decided by the edition if it is not set.
+/// * autoexamples: The same for files in `examples`.
+/// * autotests: The same for files in `tests`.
+/// * autobenches: The same for files in `benches`.
 /// * manifest: Everything else, shared with published packages.
-#[derive(Debug, Serialize, Deserialize, Getters)]
+#[derive(Debug, Serialize, Deserialize, Getters, CopyGetters)]
 pub struct PackageConfig {
     #[getset(get = "pub")]
     name: String,
     #[getset(get = "pub")]
     #[serde(default = "default_version")]
     version: semver::Version,
+    #[getset(get = "pub")]
+    #[serde(default, rename = "default-run")]
+    default_run: Option<String>,
+    #[getset(get_copy = "pub")]
+    #[serde(default)]
+    autolib: Option<bool>,
+    #[getset(get_copy = "pub")]
+    #[serde(default)]
+    autobins: Option<bool>,
+    #[getset(get_copy = "pub")]
+    #[serde(default)]
+    autoexamples: Option<bool>,
+    #[getset(get_copy = "pub")]
+    #[serde(default)]
+    autotests: Option<bool>,
+    #[getset(get_copy = "pub")]
+    #[serde(default)]
+    autobenches: Option<bool>,
     #[getset(get = "pub")]
     #[serde(flatten)]
     manifest: ManifestPackage
@@ -190,7 +232,8 @@ pub struct RepositoryConfig {
 /// * Git: Package in a git repository, its version must match `version` if there is one.  Uses the
 ///   latest commit of `master` or `main` if there is no `commit`, `branch` or `tag`.
 /// * Local: Package in a local folder, its version must match `version` if there is one.
-/// * Remote: Crate from a repository, crates.io if none is given.
+/// * Remote: Crate from a registry, crates.io if there is neither a `registry` name nor the url of a
+///   `registry_index`.  A `repository` is not supported yet.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DependencyConfig {
@@ -233,6 +276,10 @@ pub enum DependencyConfig {
         #[serde(default)]
         repository: Option<String>,
         #[serde(default)]
+        registry: Option<String>,
+        #[serde(default, rename = "registry-index")]
+        registry_index: Option<String>,
+        #[serde(default)]
         features: Vec<String>,
         #[serde(default = "default_features", rename = "default-features", alias = "default_features")]
         default_features: bool,
@@ -261,6 +308,7 @@ impl DependencyConfig {
             target,
             kind: Some(kind.to_string()),
             package: None,
+            registry: None,
             source: PackageSource::Cargo
         };
 
@@ -275,7 +323,9 @@ impl DependencyConfig {
                 dependency.optional = *optional;
                 dependency.source = PackageSource::Local { path: root.join(path) };
             },
-            Self::Remote { version, repository, features, default_features, package, optional } => {
+            Self::Remote {
+                version, repository, registry, registry_index, features, default_features, package, optional
+            } => {
                 anyhow::ensure!(
                     repository.is_none(),
                     "Dependency {name:?} uses a custom repository, these are not supported yet"
@@ -285,6 +335,14 @@ impl DependencyConfig {
                 dependency.default_features = *default_features;
                 dependency.package = package.clone();
                 dependency.optional = *optional;
+                dependency.source = match (registry, registry_index) {
+                    (Some(_), Some(_)) => anyhow::bail!(
+                        "Dependency {name:?} can only have one of \"registry\" and \"registry-index\""
+                    ),
+                    (Some(name), None) => PackageSource::Registry { name: name.clone() },
+                    (None, Some(url)) => PackageSource::Remote { url: url.clone() },
+                    (None, None) => PackageSource::Cargo
+                };
             },
             Self::Git {
                 git, commit, branch, tag, version, features, default_features, package, optional

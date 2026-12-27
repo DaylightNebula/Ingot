@@ -1,26 +1,27 @@
 use std::{collections::{BTreeSet, HashMap}, path::{Path, PathBuf}};
 
 use anyhow::Context;
-use nebfs::VirtualFile;
 use semver::{Version, VersionReq};
 
-use crate::{Dependency, LockFile, Package, PackageId, PackageSource};
+use crate::{Dependency, Layout, LockFile, Package, PackageId, PackageSource};
 
 mod cargo;
 mod git;
 mod local;
+mod registry;
 
 pub use cargo::{CargoResolver, CrateDependency, CrateMetadata, ManifestLib, ManifestPackage, StringOrBool};
 pub use git::GitResolver;
 pub(crate) use git::hide_credentials;
 pub use local::LocalResolver;
+pub use registry::{Registries, RegistryServer, registry_source};
 #[cfg(test)]
 pub(crate) use local::tests as test_packages;
 
 /// Finds packages by passing them to the resolver of their source.
 ///
 /// Fields:
-/// * cargo: Resolves packages from crates.io, and selects the versions and features of every package.
+/// * cargo: Resolves packages from registries, and selects the versions and features of every package.
 /// * sources: Resolvers of every other source.
 pub struct PackageResolver {
     cargo: CargoResolver,
@@ -51,15 +52,15 @@ pub struct SourcePackage {
 }
 
 impl SourceResolvers {
-    /// Creates a resolver for every source except crates.io.
+    /// Creates a resolver for every source except registries.
     ///
     /// # Parameters
-    /// * local_dep_store: Folder that dependencies are saved to.
+    /// * git: Folder that repositories are saved to.
     /// * lock: Commits of git repositories to start with.
-    pub fn new(local_dep_store: VirtualFile, lock: &LockFile) -> Self {
+    pub fn new(git: PathBuf, lock: &LockFile) -> Self {
         Self {
             local: LocalResolver::default(),
-            git: GitResolver::new(local_dep_store, lock.commits().clone())
+            git: GitResolver::new(git, lock.commits().clone())
         }
     }
 
@@ -88,13 +89,22 @@ impl PackageResolver {
     /// Creates a resolver for every supported source.
     ///
     /// # Parameters
-    /// * local_dep_store: Folder that dependencies are saved to.
+    /// * layout: Folders that dependencies are saved to.
     /// * lock: Versions to prefer.
-    pub fn new(local_dep_store: VirtualFile, lock: LockFile) -> Self {
+    pub fn new(layout: &Layout, lock: LockFile) -> Self {
         Self {
-            sources: SourceResolvers::new(local_dep_store.clone(), &lock),
-            cargo: CargoResolver::new(reqwest::Client::new(), local_dep_store, lock)
+            sources: SourceResolvers::new(layout.git(), &lock),
+            cargo: CargoResolver::new(reqwest::Client::new(), layout.crates(), lock)
         }
+    }
+
+    /// Uses the registries of a user, there is only crates.io without this.
+    ///
+    /// # Parameters
+    /// * registries: Registries that dependencies can use.
+    pub fn with_registries(mut self, registries: Registries) -> Self {
+        self.cargo.set_registries(registries);
+        self
     }
 
     /// Selects the versions of everything a workspace needs, then the features of the chosen packages.
@@ -106,6 +116,7 @@ impl PackageResolver {
     /// # Parameters
     /// * members: Metadata and folder of every package in the workspace, with the features to enable.
     /// * chosen: The same for the packages to build, returns the id of each one.
+    /// * uses_dev: Whether the chosen packages use their dev-dependencies.
     ///
     /// # Errors
     /// * No working set of versions and features was found, see `CargoResolver::select_crates`.
@@ -113,7 +124,8 @@ impl PackageResolver {
     pub async fn select(
         &mut self,
         members: &[(CrateMetadata, PathBuf, BTreeSet<String>)],
-        chosen: &[(CrateMetadata, PathBuf, BTreeSet<String>)]
+        chosen: &[(CrateMetadata, PathBuf, BTreeSet<String>)],
+        uses_dev: bool
     ) -> anyhow::Result<Vec<PackageId>> {
         // every round asks remotes that were not asked before, so this ends once all were
         loop {
@@ -125,7 +137,7 @@ impl PackageResolver {
                 continue
             }
 
-            let ids = self.select_features(chosen)?;
+            let ids = self.select_features(chosen, uses_dev)?;
             let used = self.cargo.used_sources();
             if self.sources.git.refresh(&used).await? { continue }
             self.sources.git.show_commits(&used)?;
@@ -156,6 +168,7 @@ impl PackageResolver {
                 target: None,
                 kind: None,
                 package: None,
+                registry: None,
                 source: PackageSource::Local { path: folder.clone() }
             })
             .collect();
@@ -178,19 +191,21 @@ impl PackageResolver {
     ///
     /// # Parameters
     /// * packages: Metadata and folder of every package, with the features to enable.
+    /// * uses_dev: Whether these packages use their dev-dependencies.
     ///
     /// # Errors
     /// * A package was not selected before.
     fn select_features(
         &mut self,
-        packages: &[(CrateMetadata, PathBuf, BTreeSet<String>)]
+        packages: &[(CrateMetadata, PathBuf, BTreeSet<String>)],
+        uses_dev: bool
     ) -> anyhow::Result<Vec<PackageId>> {
         let mut requests = Vec::new();
         for (metadata, folder, features) in packages {
             let SourcePackage { source, metadata } = self.sources.local.load(&metadata.name, folder, None)?;
             requests.push((PackageId::new(metadata.name, metadata.vers, source), features.clone()));
         }
-        self.cargo.select_features(&requests)?;
+        self.cargo.select_features(&requests, uses_dev)?;
         Ok(requests.into_iter().map(|(id, _)| id).collect())
     }
 
@@ -227,6 +242,21 @@ impl PackageResolver {
         self.cargo.count_packages(packages)
     }
 
+    /// Loads a package the user chose, with every crate it has.
+    ///
+    /// # Parameters
+    /// * package_id: Local package, must already be selected.
+    ///
+    /// # Errors
+    /// * The package is not local.
+    /// * One of its crates is not configured correctly, or it has none.
+    pub fn resolve_root(&self, package_id: &PackageId) -> anyhow::Result<Package> {
+        let PackageSource::Local { path } = package_id.source()
+            else { anyhow::bail!("Package {:?} is not local", package_id.name()) };
+        let (features, dependencies) = self.cargo.selection(package_id)?;
+        self.sources.local.resolve_root(package_id, path, features, dependencies)
+    }
+
     /// Loads a package into the local dependency store.
     ///
     /// # Parameters
@@ -237,7 +267,7 @@ impl PackageResolver {
     /// * The source of the package is not supported yet.
     pub async fn resolve(&mut self, package_id: &PackageId) -> anyhow::Result<Package> {
         match package_id.source() {
-            PackageSource::Cargo => self.cargo.resolve(package_id).await,
+            PackageSource::Cargo | PackageSource::Remote { .. } => self.cargo.resolve(package_id).await,
             PackageSource::Local { path } => {
                 let (features, dependencies) = self.cargo.selection(package_id)?;
                 self.sources.local.resolve(package_id, path, features, dependencies)

@@ -22,7 +22,7 @@ fn setup(
     // spawn the cube
     commands.spawn((
         Mesh3d(meshes.add(Cuboid::default())),
-        MeshMaterial3d(materials.add(Color::srgb(0.8, 0.4, 0.2))),
+        MeshMaterial3d(materials.add(Color::srgb(0.8, 0.2, 0.2))),
         Spin
     ));
 

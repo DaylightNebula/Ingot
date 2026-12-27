@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, time::SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +6,26 @@ use crate::{ObservedInputs, hash_json, hash_path};
 
 /// Stands for the `OUT_DIR` of a build script in saved search paths.
 const OUT_DIR_TOKEN: &str = "${OUT_DIR}";
+
+/// Variables that ingot adds something to, so the value of the user still matters.
+pub const FLAG_VARIABLES: [&str; 2] = ["CFLAGS", "CXXFLAGS"];
+
+/// Saved after a build script ran, it only runs again if this is no longer correct.
+///
+/// Fields:
+/// * key: Hash of the script and what it gets from dependencies.
+/// * slot: Same for all runs that replace each other, see `BuildUnit::slot`.
+/// * observed: Inputs the script asked to be tracked.
+/// * digest: Hash of what the script produced.
+/// * output: What the script printed.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ScriptRecord {
+    pub key: String,
+    pub slot: String,
+    pub observed: ObservedInputs,
+    pub digest: String,
+    pub output: ScriptOutput
+}
 
 /// Everything a build script asked for by printing `cargo:` or `cargo::` lines.
 ///
@@ -15,7 +35,8 @@ const OUT_DIR_TOKEN: &str = "${OUT_DIR}";
 /// * env: Environment variables for rustc.
 /// * link_libs: Values for `-l`.
 /// * link_search: Values for `-L`, dependents need these too.
-/// * link_args: Linker arguments and the kind of target they are for, empty for every kind.
+/// * link_args: Linker arguments and the kind of crate they are for, empty for every kind.  Those for a
+///   single program are for `bin=NAME`.
 /// * metadata: Values for the build scripts of dependents, only used if the package has `links`.
 /// * warnings: Messages for the user.
 /// * errors: Messages that fail the build.
@@ -71,8 +92,14 @@ impl ScriptOutput {
                 "rustc-link-arg-bins" => output.link_args.push(("bin".to_string(), value)),
                 "rustc-link-arg-cdylib" | "rustc-cdylib-link-arg" =>
                     output.link_args.push(("cdylib".to_string(), value)),
-                "rustc-link-arg-bin" | "rustc-link-arg-tests"
-                    | "rustc-link-arg-examples" | "rustc-link-arg-benches" => {},
+                "rustc-link-arg-tests" => output.link_args.push(("test".to_string(), value)),
+                "rustc-link-arg-examples" => output.link_args.push(("example".to_string(), value)),
+                "rustc-link-arg-benches" => output.link_args.push(("bench".to_string(), value)),
+                "rustc-link-arg-bin" => {
+                    let Some((name, arg)) = value.split_once('=')
+                        else { anyhow::bail!("Build script printed {value:?} instead of NAME=ARGUMENT") };
+                    output.link_args.push((format!("bin={name}"), arg.to_string()));
+                },
                 "rerun-if-changed" => output.rerun_files.push(value),
                 "rerun-if-env-changed" => output.rerun_env.push(value),
                 "warning" => output.warnings.push(value),
@@ -119,23 +146,37 @@ impl ScriptOutput {
     ///
     /// # Parameters
     /// * root: Folder of the package.
+    /// * out_dir: Folder the script wrote to, its own files cannot be inputs.
     /// * is_local: Whether files of the package can change, published ones cannot.
+    /// * known_env: Variables that ingot set, these are already part of the key.
+    /// * start: When the script was started.
     ///
     /// # Errors
     /// * An input exists but cannot be read.
-    pub fn observed_inputs(&self, root: &Path, is_local: bool) -> anyhow::Result<ObservedInputs> {
+    pub fn observed_inputs(
+        &self,
+        root: &Path,
+        out_dir: &Path,
+        is_local: bool,
+        known_env: &BTreeMap<String, String>,
+        start: SystemTime
+    ) -> anyhow::Result<ObservedInputs> {
         let mut observed = ObservedInputs::default();
-        for name in &self.rerun_env { observed.add_env(name); }
+        for name in &self.rerun_env {
+            let is_known = known_env.contains_key(name) && !FLAG_VARIABLES.contains(&name.as_str());
+            if !is_known { observed.add_env(name); }
+        }
         for file in &self.rerun_files {
-            if is_local || !root.join(file).starts_with(root) { observed.add_file(root, file)?; }
+            if root.join(file).starts_with(out_dir) { continue }
+            if is_local || !root.join(file).starts_with(root) { observed.add_read_file(root, file, start)?; }
         }
 
         // like cargo, assume a script that lists nothing reads the whole package
         let lists_inputs = !self.rerun_env.is_empty() || !self.rerun_files.is_empty();
         if is_local && !lists_inputs { observed.add_file(root, "")?; }
 
-        // scripts can always read the folder they run in
-        if is_local { observed.root = Some(root.to_path_buf()); }
+        // scripts can always read the folder they run in, shared ones are only wrong if that was moved
+        observed.root = Some(root.to_path_buf());
 
         Ok(observed)
     }
@@ -179,6 +220,8 @@ mod tests {
             cargo:rustc-link-search=native=/out/lib\n\
             cargo:include=/include\n\
             cargo::metadata=root=/root\n\
+            cargo:rustc-link-arg-bin=tool=-Wl,-x=1\n\
+            cargo:rustc-link-arg-tests=-t\n\
             cargo::error=bad";
         let output = ScriptOutput::parse(stdout, Path::new("/out"))?;
 
@@ -190,6 +233,8 @@ mod tests {
         assert_eq!(output.metadata.get("include").map(String::as_str), Some("/include"));
         assert_eq!(output.metadata.get("root").map(String::as_str), Some("/root"));
         assert_eq!(output.errors, ["bad"]);
+        let link_args = [("bin=tool", "-Wl,-x=1"), ("test", "-t")].map(|(kind, arg)| (kind.to_string(), arg.to_string()));
+        assert_eq!(output.link_args, link_args);
         Ok(())
     }
 
@@ -199,6 +244,7 @@ mod tests {
         assert!(ScriptOutput::parse("cargo::unknown=1", out_dir).is_err());
         assert!(ScriptOutput::parse("cargo:rustc-cfg", out_dir).is_err());
         assert!(ScriptOutput::parse("cargo:rustc-env=KEY", out_dir).is_err());
+        assert!(ScriptOutput::parse("cargo:rustc-link-arg-bin=ARG", out_dir).is_err());
         assert!(ScriptOutput::parse("cargo:rustc-flags=-C x", out_dir).is_err());
     }
 
@@ -216,8 +262,9 @@ mod tests {
     fn scripts_without_inputs_depend_on_local_packages() -> anyhow::Result<()> {
         let root = Path::new("/ingot-does-not-exist");
         let output = ScriptOutput::parse("", root)?;
-        assert!(output.observed_inputs(root, true)?.files.contains_key(""));
-        assert!(output.observed_inputs(root, false)?.files.is_empty());
+        let observed = |is_local| output.observed_inputs(root, Path::new("/out"), is_local, &BTreeMap::new(), SystemTime::now());
+        assert!(observed(true)?.files.contains_key(""));
+        assert!(observed(false)?.files.is_empty());
         Ok(())
     }
 }

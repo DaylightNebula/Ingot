@@ -2,7 +2,7 @@ use std::{collections::{BTreeSet, HashMap}, fs, path::{Path, PathBuf}};
 
 use anyhow::Context;
 
-use crate::{Config, Dependency, LoadedManifest, Package, PackageId, PackageSource, PackageType, SourcePackage};
+use crate::{Config, Dependency, LoadedManifest, Package, PackageId, PackageSource, SourcePackage, Target, find_targets};
 
 /// Loads packages from folders on this machine, for dependencies with a `path`.
 ///
@@ -68,28 +68,71 @@ impl LocalResolver {
         features: BTreeSet<String>,
         dependencies: Vec<Dependency>
     ) -> anyhow::Result<Package> {
+        let package = self.create(package_id, root, features, dependencies)?;
+        anyhow::ensure!(
+            package.library().is_some(),
+            "Local package {:?} in {root:?} cannot be a dependency, it has no library",
+            package_id.name()
+        );
+        Ok(package)
+    }
+
+    /// Resolves a local package that the user chose, with every crate it has.
+    ///
+    /// # Parameters
+    /// * package_id: Package to resolve, must already be loaded by `load`.
+    /// * root: Folder of the package, as returned by `load`.
+    /// * features: Every enabled feature.
+    /// * dependencies: Selected dependencies.
+    ///
+    /// # Errors
+    /// * The package was not loaded.
+    /// * The package has no crates, or one of them is not configured correctly.
+    pub fn resolve_root(
+        &self,
+        package_id: &PackageId,
+        root: &Path,
+        features: BTreeSet<String>,
+        dependencies: Vec<Dependency>
+    ) -> anyhow::Result<Package> {
+        let mut package = self.create(package_id, root, features, dependencies)?;
+        let config = &self.get(root)?.config;
+        if let Some(lib) = config.lib() {
+            let path = Target::library(Some(lib), package_id.name(), root).path;
+            anyhow::ensure!(package.library().is_some(), "The library {path:?} does not exist");
+        }
+
+        let targets = find_targets(config, root)?;
+        anyhow::ensure!(
+            package.library().is_some() || !targets.is_empty(),
+            "Failed to find a crate, a package needs a src/lib.rs, a src/main.rs or a [[bin]] in its manifest"
+        );
+        package.set_targets(targets);
+        Ok(package)
+    }
+
+    /// Creates a package with its library, if that exists.
+    fn create(
+        &self,
+        package_id: &PackageId,
+        root: &Path,
+        features: BTreeSet<String>,
+        dependencies: Vec<Dependency>
+    ) -> anyhow::Result<Package> {
         let LoadedManifest { config, content_hash } = self.get(root)?;
         let (name, version) = (package_id.name(), package_id.version());
         let manifest = config.package().manifest();
-
-        // find the library, using the defaults cargo has for anything the manifest leaves out
-        let lib = config.lib();
-        let lib_root = root.join(lib.path.as_deref().unwrap_or(Path::new("src/lib.rs")));
-        anyhow::ensure!(
-            lib_root.is_file(),
-            "Local package {name:?} cannot be a dependency, its library {lib_root:?} does not exist"
-        );
-        let package_type = if lib.proc_macro { PackageType::ProcMacro } else { PackageType::Lib };
-        let crate_name = lib.name.clone().unwrap_or_else(|| name.replace('-', "_"));
+        let can_have_library = config.lib().is_some() || config.package().autolib() != Some(false);
+        let library = Some(Target::library(config.lib().as_ref(), name, root))
+            .filter(|library| can_have_library && library.path.is_file());
 
         Ok(Package::new(
             package_id.clone(),
             name.clone(),
-            crate_name,
             manifest.edition,
-            package_type,
+            library,
+            Vec::new(),
             root.to_path_buf(),
-            lib_root,
             manifest.build_script(root),
             manifest.links.clone(),
             content_hash.clone(),
@@ -109,12 +152,10 @@ impl LocalResolver {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use nebfs::{File, PathElement, VirtualFile};
-
     use super::*;
     use crate::{
         BuildTarget, Builder, BuiltPackage, CompilerSettings, FeatureArgs, Layout, LockFile,
-        PackageArgs, PackageResolver, Project, Workspace
+        PackageArgs, PackageResolver, Project, TargetRequest, Workspace
     };
 
     /// Creates an empty folder for a test.
@@ -142,22 +183,21 @@ pub(crate) mod tests {
         Ok(fs::write(folder.join("src").join(file), code)?)
     }
 
-    /// Converts a path.  Absolute ones lose their first slash if they are parsed.
-    pub(crate) fn virtual_file(path: &Path) -> VirtualFile {
-        let mut file: VirtualFile = "local://.".into();
-        file.append(PathElement::Path(path.display().to_string()));
-        file
+    /// Lays out a build in a folder, with a shared folder of its own.
+    pub(crate) fn test_layout(root: &Path) -> Layout {
+        Layout::new(&root.join("target"), "debug", &root.join("shared"))
     }
 
     /// Resolves the package `app` in a folder.
     async fn resolve(root: &Path) -> anyhow::Result<Project> {
         let app = root.join("app");
         let workspace = Workspace::load(&app.join("Cargo.toml"))?;
-        let mut resolver = PackageResolver::new(virtual_file(&root.join("store")), LockFile::default());
+        let mut resolver = PackageResolver::new(&test_layout(root), LockFile::default());
         let mut project = Project::from_workspace(
             &workspace,
             &PackageArgs::default(),
             &FeatureArgs::default(),
+            &TargetRequest::default(),
             &mut resolver
         ).await?;
         project.resolve_project(&mut resolver).await?;
@@ -167,7 +207,7 @@ pub(crate) mod tests {
     /// Resolves and builds the package `app` in a folder, and returns what it prints.
     async fn build(root: &Path) -> anyhow::Result<(BuiltPackage, String)> {
         let project = resolve(root).await?;
-        let layout = Layout::new(&root.join("target"), "debug");
+        let layout = test_layout(root);
         let built = Builder::new(CompilerSettings::dev(), BuildTarget::host().await?, layout)
             .build(&project)
             .await?
@@ -178,12 +218,14 @@ pub(crate) mod tests {
 
     /// Finds the compiled files of a package, with the time each one was written.
     fn artifacts(root: &Path, name: &str) -> anyhow::Result<BTreeSet<(PathBuf, std::time::SystemTime)>> {
-        fs::read_dir(root.join("target/debug/deps").join(name))?
-            .map(|entry| {
-                let file = entry?.path().join("record.json");
-                Ok((file.clone(), fs::metadata(&file)?.modified()?))
-            })
-            .collect()
+        let mut files = BTreeSet::new();
+        for key in fs::read_dir(root.join(name).join("target/ingot/v1/units").join(name))? {
+            for variant in fs::read_dir(key?.path())? {
+                let file = variant?.path().join(format!("lib{name}.rlib"));
+                files.insert((file.clone(), fs::metadata(&file)?.modified()?));
+            }
+        }
+        Ok(files)
     }
 
     /// Gets the full message of an error.

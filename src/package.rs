@@ -4,17 +4,18 @@ use derive_more::Constructor;
 use getset::{CopyGetters, Getters, MutGetters, Setters};
 use serde::{Deserialize, Serialize};
 
-/// The internal representation of a package we need to build including what the package is,
+use crate::Target;
+
+/// The internal representation of a package we need to build including which crates it has,
 /// how to build it, its content hash, its links and finally dependencies.
 ///
 /// Fields:
 /// * id: Name, version and source of the package.
 /// * name: Name of the package.
-/// * crate_name: Name of the compiled crate, usually the package name with underscores.
 /// * edition: Rust edition the package is written in.
-/// * package_type: Kind of crate the package is compiled to.
+/// * library: The crate that other packages can use, if there is one.
+/// * targets: Every other crate except the build script, only known for packages the user chose.
 /// * root_dir: Folder of the package.
-/// * local_path: Root source file of the package.
 /// * build_script: Build script to run before compiling, if there is one.
 /// * links: Native library the package links to.
 /// * content_hash: Hash of the package's content.
@@ -27,16 +28,14 @@ pub struct Package {
     id: PackageId,
     #[getset(get = "pub")]
     name: String,
-    #[getset(get = "pub")]
-    crate_name: String,
     #[getset(get_copy = "pub")]
     edition: Edition,
-    #[getset(get_copy = "pub")]
-    package_type: PackageType,
+    #[getset(get = "pub")]
+    library: Option<Target>,
+    #[getset(get = "pub", set = "pub")]
+    targets: Vec<Target>,
     #[getset(get = "pub")]
     root_dir: PathBuf,
-    #[getset(get = "pub")]
-    local_path: PathBuf,
     #[getset(get = "pub")]
     build_script: Option<PathBuf>,
     #[getset(get = "pub")]
@@ -100,7 +99,8 @@ pub struct Dependency {
 /// Variants:
 /// * Cargo: Published on crates.io, the default.
 /// * Local: Folder on this machine.
-/// * Remote: Url of a custom repository.
+/// * Registry: Name of a registry, as it is in a manifest.  `Registries::find` replaces it with `Remote`.
+/// * Remote: Url of the index of a registry other than crates.io.
 /// * Git: Package in a git repository, `folder` is its place in there if that is known.  Once it is
 ///   loaded, `reference` is always the full hash of a commit.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -108,8 +108,22 @@ pub enum PackageSource {
     #[default]
     Cargo,
     Local { path: PathBuf },
+    Registry { name: String },
     Remote { url: String },
     Git { url: String, reference: GitReference, folder: Option<PathBuf> }
+}
+
+impl PackageSource {
+    /// Checks if this is crates.io or another registry, so there can be several versions.
+    pub fn is_registry(&self) -> bool { matches!(self, Self::Cargo | Self::Remote { .. }) }
+
+    /// Gets the url of the index of a registry, `None` for crates.io and other sources.
+    pub fn registry_url(&self) -> Option<&str> {
+        match self {
+            Self::Remote { url } => Some(url),
+            _ => None
+        }
+    }
 }
 
 /// Which commit of a git repository is used.

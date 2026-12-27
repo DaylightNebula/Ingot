@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::{Path, PathBuf}, str::FromStr};
+use std::{collections::BTreeMap, path::PathBuf, str::FromStr};
 
 use anyhow::Context;
 use cargo_platform::{Cfg, Platform};
@@ -7,20 +7,18 @@ use getset::{CopyGetters, Getters};
 use serde::Serialize;
 use tokio::process::Command;
 
-use crate::{DebugInfo, Edition, Lto, OptLevel, Package, PackageType, PanicStrategy, Strip};
+use crate::{DebugInfo, Edition, Lto, OptLevel, Package, PackageType, PanicStrategy, Strip, Target};
 
-/// A crate of a package that is compiled, either the package itself or its build script.
+/// A crate of a package, and how it is compiled.
 ///
 /// Fields:
-/// * crate_name: Name of the crate.
-/// * crate_type: Kind of file to compile.
-/// * path: Root source file.
-/// * is_root: Whether this is a program the user is building.
+/// * target: Crate to compile.
+/// * is_test: Whether to compile its tests or benchmarks.
+/// * is_root: Whether only the user needs the file, for example a program or a test.
 #[derive(Debug, Clone, Copy)]
 pub struct CrateSource<'a> {
-    pub crate_name: &'a str,
-    pub crate_type: PackageType,
-    pub path: &'a Path,
+    pub target: &'a Target,
+    pub is_test: bool,
     pub is_root: bool
 }
 
@@ -81,26 +79,19 @@ impl CompilerSettings {
         source: &CrateSource,
         metadata: &str
     ) -> Command {
-        let edition = match package.edition() {
-            Edition::E2015 => "2015",
-            Edition::E2018 => "2018",
-            Edition::E2021 => "2021",
-            Edition::E2024 => "2024"
-        };
-        let crate_type = match source.crate_type {
-            PackageType::Bin => "bin",
-            PackageType::Lib => "lib",
-            PackageType::Rlib => "rlib",
-            PackageType::ProcMacro => "proc-macro",
-            PackageType::Cdylib => "cdylib"
+        let target_crate = source.target;
+        let kind = match (source.is_test, target_crate.harness) {
+            (false, _) => vec!["--crate-type", crate_type_name(target_crate.crate_type)],
+            (true, true) => vec!["--test"],
+            (true, false) => vec!["--cfg", "test"]
         };
 
         let mut command = Command::new(target.rustc());
         command
             .current_dir(package.root_dir())
-            .args(["--crate-name", source.crate_name])
-            .args(["--crate-type", crate_type])
-            .args(["--edition", edition])
+            .args(["--crate-name", &target_crate.crate_name()])
+            .args(kind)
+            .args(["--edition", edition_name(package.edition())])
             .args(self.codegen_args())
             .arg(format!("-Cmetadata={metadata}"));
         for feature in package.features() {
@@ -108,12 +99,12 @@ impl CompilerSettings {
         }
 
         // proc macros also need the proc_macro crate that is built into rustc
-        if source.crate_type == PackageType::ProcMacro { command.args(["--extern", "proc_macro"]); }
+        if target_crate.crate_type == PackageType::ProcMacro { command.args(["--extern", "proc_macro"]); }
 
         // hide the lints of published packages, their users cannot fix them
         if !package.is_local() { command.args(["--cap-lints", "allow"]); }
 
-        command.arg(source.path);
+        command.arg(&target_crate.path);
         command
     }
 
@@ -157,6 +148,33 @@ impl CompilerSettings {
             format!("-Cdebug-assertions={}", self.debug_assertions),
             format!("-Coverflow-checks={}", self.overflow_checks)
         ]
+    }
+}
+
+/// Gets the name rustc and rustdoc have for an edition.
+///
+/// # Parameters
+/// * edition: Edition of a package.
+pub fn edition_name(edition: Edition) -> &'static str {
+    match edition {
+        Edition::E2015 => "2015",
+        Edition::E2018 => "2018",
+        Edition::E2021 => "2021",
+        Edition::E2024 => "2024"
+    }
+}
+
+/// Gets the name rustc and rustdoc have for a kind of file.
+///
+/// # Parameters
+/// * crate_type: Kind of file.
+pub fn crate_type_name(crate_type: PackageType) -> &'static str {
+    match crate_type {
+        PackageType::Bin => "bin",
+        PackageType::Lib => "lib",
+        PackageType::Rlib => "rlib",
+        PackageType::ProcMacro => "proc-macro",
+        PackageType::Cdylib => "cdylib"
     }
 }
 
@@ -207,6 +225,15 @@ impl BuildTarget {
     /// the folder of a package contains a `rust-toolchain.toml`.
     pub fn rustc(&self) -> PathBuf { self.sysroot.join("bin/rustc") }
 
+    /// Gets the rustdoc of the same toolchain.
+    pub fn rustdoc(&self) -> PathBuf { self.sysroot.join("bin/rustdoc") }
+
+    /// Gets the folders with the dynamic libraries of the toolchain, tests of macros need them.
+    pub fn library_folders(&self) -> [PathBuf; 2] {
+        let folder = if cfg!(windows) { "bin" } else { "lib" };
+        [self.sysroot.join("lib/rustlib").join(&self.triple).join("lib"), self.sysroot.join(folder)]
+    }
+
     /// Gets the cargo of the same toolchain, some build scripts run it.
     pub fn cargo(&self) -> PathBuf { self.sysroot.join("bin/cargo") }
 
@@ -232,7 +259,7 @@ impl BuildTarget {
             ("TARGET".to_string(), self.triple.clone()),
             ("HOST".to_string(), self.triple.clone()),
             ("RUSTC".to_string(), self.rustc().display().to_string()),
-            ("RUSTDOC".to_string(), self.sysroot.join("bin/rustdoc").display().to_string())
+            ("RUSTDOC".to_string(), self.rustdoc().display().to_string())
         ]);
         env
     }

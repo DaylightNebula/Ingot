@@ -4,12 +4,13 @@ use anyhow::Context;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
-use crate::hash_bytes;
+use crate::{PackageSource, hash_bytes, registry_source, rename, temporary_path};
 
 /// Version of the lock file format, other versions are ignored and replaced.
 const LOCK_VERSION: u32 = 1;
 
 /// How crates.io is written in `Cargo.lock`.
+#[cfg(test)]
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 /// Versions that were selected by the last build, so later ones select the same.
@@ -35,11 +36,14 @@ pub struct LockFile {
 /// Fields:
 /// * name: Name of the package.
 /// * version: Selected version.
+/// * registry: Url of the index it comes from, `None` for crates.io.
 /// * checksum: SHA-256 of its `.crate` file.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LockedPackage {
     pub name: String,
     pub version: Version,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry: Option<String>,
     pub checksum: String
 }
 
@@ -100,14 +104,15 @@ impl LockFile {
             existing => existing.map(|lock| lock.commits).unwrap_or_default()
         };
 
-        // otherwise take every crates.io package from cargo's
+        // otherwise take every package of a supported registry from cargo's
         let cargo: CargoLock = toml::from_str(&cargo_content.unwrap_or_default())
             .with_context(|| format!("Failed to parse {cargo_lock:?}"))?;
         let packages = cargo.package
             .into_iter()
-            .filter(|package| package.source.as_deref() == Some(CRATES_IO))
-            .filter_map(|CargoLockPackage { name, version, checksum, .. }| {
-                Some(LockedPackage { name, version, checksum: checksum? })
+            .filter_map(|CargoLockPackage { name, version, source, checksum }| {
+                let source = registry_source(&source?).ok()?;
+                let registry = source.registry_url().map(str::to_string);
+                Some(LockedPackage { name, version, registry, checksum: checksum? })
             })
             .collect();
         Ok(Self { version: LOCK_VERSION, cargo_lock: cargo_hash, packages, commits })
@@ -116,12 +121,13 @@ impl LockFile {
     /// Finds the locked checksum of a version, `None` if that version is not locked.
     ///
     /// # Parameters
+    /// * source: Registry of the package.
     /// * name: Name of the package.
     /// * version: Version of the package.
-    pub fn checksum(&self, name: &str, version: &Version) -> Option<&str> {
+    pub fn checksum(&self, source: &PackageSource, name: &str, version: &Version) -> Option<&str> {
         self.packages
             .iter()
-            .find(|package| package.name == name && package.version == *version)
+            .find(|package| package.is_from(source, name) && package.version == *version)
             .map(|package| package.checksum.as_str())
     }
 
@@ -131,12 +137,13 @@ impl LockFile {
     /// Checks if a locked version of a package can be used for a range.
     ///
     /// # Parameters
+    /// * source: Registry of the package.
     /// * name: Name of the package.
     /// * range: Range the version has to be in.
-    pub fn has_match(&self, name: &str, range: &VersionReq) -> bool {
+    pub fn has_match(&self, source: &PackageSource, name: &str, range: &VersionReq) -> bool {
         self.packages
             .iter()
-            .any(|package| package.name == name && range.matches(&package.version))
+            .any(|package| package.is_from(source, name) && range.matches(&package.version))
     }
 
     /// Replaces the locked packages and commits, and saves the lock file if they changed.
@@ -162,10 +169,17 @@ impl LockFile {
         // write to a temporary file then rename, so a crash never leaves half a lock file
         let folder = path.parent().context("Lock file has no parent folder")?;
         fs::create_dir_all(folder).with_context(|| format!("Failed to create {folder:?}"))?;
-        let temp = path.with_extension("lock.tmp");
+        let temp = temporary_path(path);
         fs::write(&temp, content)
             .with_context(|| format!("Failed to write {temp:?}"))?;
-        fs::rename(&temp, path).with_context(|| format!("Failed to save {path:?}"))
+        rename(&temp, path)
+    }
+}
+
+impl LockedPackage {
+    /// Checks if this is a version of a crate from a registry.
+    fn is_from(&self, source: &PackageSource, name: &str) -> bool {
+        self.name == name && self.registry.as_deref() == source.registry_url()
     }
 }
 
@@ -200,12 +214,13 @@ mod tests {
         write_cargo_lock(&cargo_lock, "1.0.0")?;
         let mut lock = LockFile::load(&path, &cargo_lock)?;
         assert_eq!(lock.packages.len(), 1);
-        assert_eq!(lock.checksum("a", &Version::new(1, 0, 0)), Some("sum"));
+        assert_eq!(lock.checksum(&PackageSource::Cargo, "a", &Version::new(1, 0, 0)), Some("sum"));
 
         // our own lock file is used while cargo's stays the same
         let package = LockedPackage {
             name: "b".to_string(),
             version: Version::new(2, 0, 0),
+            registry: None,
             checksum: "other".to_string()
         };
         lock.update(&path, BTreeSet::from([package]), BTreeSet::new())?;
@@ -214,7 +229,7 @@ mod tests {
         // changing it starts over, deleting it does not
         write_cargo_lock(&cargo_lock, "1.0.1")?;
         let changed = LockFile::load(&path, &cargo_lock)?;
-        assert!(changed.checksum("a", &Version::new(1, 0, 1)).is_some());
+        assert!(changed.checksum(&PackageSource::Cargo, "a", &Version::new(1, 0, 1)).is_some());
         fs::remove_file(&cargo_lock)?;
         assert_eq!(LockFile::load(&path, &cargo_lock)?, lock);
 
@@ -246,6 +261,37 @@ mod tests {
         let lock = LockFile::load(&path, &folder.join("Cargo.lock"))?;
         assert_eq!(lock.version, LOCK_VERSION);
         assert!(lock.packages.is_empty());
+
+        fs::remove_dir_all(&folder)?;
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_registries_apart() -> anyhow::Result<()> {
+        let folder = test_folder("registries")?;
+        let (path, cargo_lock) = (folder.join("ingot.lock"), folder.join("Cargo.lock"));
+        let url = "sparse+https://example.com/index/";
+        let packages = [(CRATES_IO, "one"), (url, "two"), ("registry+https://example.com/git", "three")]
+            .map(|(source, checksum)| format!(
+                "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = {source:?}\nchecksum = {checksum:?}\n"
+            ));
+        fs::write(&cargo_lock, format!("version = 4\n{}", packages.concat()))?;
+
+        // registries that are not supported are left out
+        let mut lock = LockFile::load(&path, &cargo_lock)?;
+        assert_eq!(lock.packages.len(), 2);
+        let version = Version::new(1, 0, 0);
+        let other = PackageSource::Remote { url: url.to_string() };
+        assert_eq!(lock.checksum(&PackageSource::Cargo, "a", &version), Some("one"));
+        assert_eq!(lock.checksum(&other, "a", &version), Some("two"));
+        let unknown = PackageSource::Remote { url: "sparse+https://other/".to_string() };
+        assert!(!lock.has_match(&unknown, "a", &VersionReq::STAR));
+
+        // only crates that are not from crates.io have a registry in our own lock file
+        let packages = lock.packages.clone();
+        lock.update(&path, packages, BTreeSet::new())?;
+        assert_eq!(fs::read_to_string(&path)?.matches("registry = ").count(), 1);
+        assert_eq!(LockFile::load(&path, &cargo_lock)?, lock);
 
         fs::remove_dir_all(&folder)?;
         Ok(())

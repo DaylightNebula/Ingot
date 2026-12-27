@@ -4,10 +4,9 @@ use std::{
 };
 
 use anyhow::Context;
-use nebfs::{File, LocalFileBackend, PathElement, VirtualFile};
 use tokio::{io::AsyncReadExt, process::Command, time::{sleep, timeout}};
 
-use crate::{Dependency, GitReference, LocalResolver, LockedCommit, Package, PackageId, PackageSource, SourcePackage, hash_bytes, hash_json};
+use crate::{Dependency, FileLock, GitReference, LocalResolver, LockedCommit, Package, PackageId, PackageSource, SourcePackage, hash_bytes, hash_json, move_folder, unique_name};
 
 /// Kinds of urls that can be used.  Git supports more, but some of those run any command.
 const PROTOCOLS: [&str; 7] = ["https", "http", "ssh", "git+ssh", "ssh+git", "git", "file"];
@@ -43,7 +42,7 @@ const REPOSITORY_VARIABLES: [&str; 10] = [
 /// Loads packages from git repositories with the installed `git`.
 ///
 /// Fields:
-/// * local_dep_store: Folder that repositories are saved to.
+/// * folder: Folder that repositories are saved to.
 /// * locked: Commits of the last build, used until `refresh` finds a newer one.
 /// * commits: Commit of every repository id and reference used so far.
 /// * unchecked: Urls of those that still have the commit of the last build, there can be a newer one.
@@ -51,7 +50,7 @@ const REPOSITORY_VARIABLES: [&str; 10] = [
 /// * checkouts: Files of every repository id and commit used so far.
 /// * packages: Loads the packages inside of the checkouts.
 pub struct GitResolver {
-    local_dep_store: VirtualFile,
+    folder: PathBuf,
     locked: BTreeSet<LockedCommit>,
     commits: HashMap<(String, GitReference), String>,
     unchecked: BTreeMap<(String, GitReference), String>,
@@ -68,12 +67,14 @@ pub struct GitResolver {
 /// * id: The same for every way to write the url, identifies the repository.
 /// * database: Bare repository with every commit that was fetched.
 /// * checkouts: Folder with the files of each used commit.
+/// * lock: Locked while the database is changed.
 struct Repository {
     source_url: String,
     url: String,
     id: String,
     database: PathBuf,
-    checkouts: PathBuf
+    checkouts: PathBuf,
+    lock: PathBuf
 }
 
 /// The files of a commit.
@@ -125,11 +126,11 @@ impl GitResolver {
     /// Creates a resolver that has not used any repository yet.
     ///
     /// # Parameters
-    /// * local_dep_store: Folder to save repositories to.
+    /// * folder: Folder to save repositories to, see `Layout::git`.
     /// * locked: Commits of the last build.
-    pub fn new(local_dep_store: VirtualFile, locked: BTreeSet<LockedCommit>) -> Self {
+    pub fn new(folder: PathBuf, locked: BTreeSet<LockedCommit>) -> Self {
         Self {
-            local_dep_store,
+            folder,
             locked,
             commits: HashMap::new(),
             unchecked: BTreeMap::new(),
@@ -344,15 +345,13 @@ impl GitResolver {
             .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_', "_");
         let folder = format!("{name}-{}", &hash_bytes(id.as_bytes())[..16]);
 
-        let mut store = self.local_dep_store.clone();
-        store.append(PathElement::Path("git".into()));
-        let store = std::path::absolute(LocalFileBackend::new()?.resolve_path(&store))?;
         Ok(Repository {
             source_url: url.to_string(),
             url: hide_credentials(url),
             id,
-            database: store.join("db").join(&folder),
-            checkouts: store.join("checkouts").join(&folder)
+            database: self.folder.join("db").join(&folder),
+            checkouts: self.folder.join("checkouts").join(&folder),
+            lock: self.folder.join("locks").join(&folder)
         })
     }
 
@@ -436,6 +435,7 @@ impl Repository {
         // a finished checkout needs nothing else, not even git
         if is_full_hash(hash) && self.checkouts.join(hash).is_dir() { return Ok(Some(hash.to_string())) }
         self.create_database().await?;
+        let _lock = FileLock::exclusive(&self.lock, &self.id).await?;
         if let Some(commit) = self.find_hash(hash).await? { return Ok(Some(commit)) }
 
         // most servers can send a single commit, even if it is not part of a branch
@@ -486,6 +486,10 @@ impl Repository {
             .with_context(|| format!("{name:?} has no commit in {}", self.id))?;
         if let Some(commit) = self.find_hash(commit).await? { return Ok(commit) }
 
+        // another build may have fetched it while this one waited
+        let _lock = FileLock::exclusive(&self.lock, &self.id).await?;
+        if let Some(commit) = self.find_hash(commit).await? { return Ok(commit) }
+
         // every commit gets a ref of its own, so git never deletes one that is still needed
         eprintln!("Fetching commit {commit} of {}", self.id);
         let remote_name = name.trim_end_matches("^{}");
@@ -497,6 +501,7 @@ impl Repository {
 
     /// Creates the database.  Repairs an unfinished one, and does nothing if it already exists.
     async fn create_database(&self) -> anyhow::Result<()> {
+        let _lock = FileLock::exclusive(&self.lock, &self.id).await?;
         fs::create_dir_all(&self.database)
             .with_context(|| format!("Failed to create {:?}", self.database))?;
         self.run(&self.database, &["init", "--quiet", "--bare", "--template="]).await?;
@@ -536,10 +541,7 @@ impl Repository {
 
     /// Writes the files of a commit to a folder, which only exists once everything is there.
     async fn check_out(&self, commit: &str, folder: &Path) -> anyhow::Result<()> {
-        let temp = self.checkouts.join(format!("tmp-{commit}-{}", std::process::id()));
-        if temp.exists() {
-            fs::remove_dir_all(&temp).with_context(|| format!("Failed to clear {temp:?}"))?;
-        }
+        let temp = self.checkouts.join(format!("tmp-{commit}-{}", unique_name()));
         fs::create_dir_all(&temp).with_context(|| format!("Failed to create {temp:?}"))?;
 
         let result = self.write_files(commit, &temp).await;
@@ -547,10 +549,7 @@ impl Repository {
         result?;
 
         // another build may have been faster, its files are the same
-        if let Err(error) = fs::rename(&temp, folder) {
-            fs::remove_dir_all(&temp).with_context(|| format!("Failed to remove {temp:?}"))?;
-            if !folder.is_dir() { return Err(error).with_context(|| format!("Failed to save {folder:?}")) }
-        }
+        move_folder(&temp, folder)?;
         Ok(())
     }
 
@@ -1030,8 +1029,8 @@ fn start_error(error: io::Error) -> anyhow::Error {
 mod tests {
     use super::*;
     use crate::{
-        BuildTarget, Builder, CompilerSettings, FeatureArgs, Layout, LockFile, PackageArgs,
-        PackageResolver, Project, Workspace, resolver::test_packages::{message, test_folder, virtual_file, write_package}
+        BuildTarget, Builder, CompilerSettings, FeatureArgs, LockFile, PackageArgs,
+        PackageResolver, Project, TargetRequest, Workspace, resolver::test_packages::{message, test_folder, test_layout, write_package}
     };
 
     /// Runs git in a folder without the settings of the user, and returns what it prints.
@@ -1100,11 +1099,12 @@ mod tests {
         let workspace = Workspace::load(&app.join("Cargo.toml"))?;
         let lock_file = root.join("target/ingot.lock");
         let lock = LockFile::load(&lock_file, &app.join("Cargo.lock"))?;
-        let mut resolver = PackageResolver::new(virtual_file(&root.join("target")), lock);
+        let mut resolver = PackageResolver::new(&test_layout(root), lock);
         let mut project = Project::from_workspace(
             &workspace,
             packages,
             &FeatureArgs::default(),
+            &TargetRequest::default(),
             &mut resolver
         ).await?;
         resolver.save_lock(&lock_file)?;
@@ -1115,7 +1115,7 @@ mod tests {
     /// Resolves and builds the package `app` in a folder, and returns what it prints.
     async fn build(root: &Path) -> anyhow::Result<String> {
         let project = resolve(root).await?;
-        let layout = Layout::new(&root.join("target"), "debug");
+        let layout = test_layout(root);
         let built = Builder::new(CompilerSettings::dev(), BuildTarget::host().await?, layout)
             .build(&project)
             .await?
@@ -1300,12 +1300,14 @@ mod tests {
 
         // nothing that dependents use has a path of this machine
         let private = root.display().to_string();
-        for package in expected.map(|(name, _)| root.join("target/debug/deps").join(name)) {
+        for package in expected.map(|(name, _)| root.join("shared/builds/v1/units").join(name)) {
             for unit in fs::read_dir(package)? {
-                for file in fs::read_dir(unit?.path())? {
-                    let file = file?.path();
-                    let content = String::from_utf8_lossy(&fs::read(&file)?).into_owned();
-                    assert!(!content.contains(&private), "{file:?}");
+                for variant in fs::read_dir(unit?.path())? {
+                    for file in fs::read_dir(variant?.path())? {
+                        let file = file?.path();
+                        let content = String::from_utf8_lossy(&fs::read(&file)?).into_owned();
+                        assert!(!content.contains(&private), "{file:?}");
+                    }
                 }
             }
         }
@@ -1379,7 +1381,7 @@ mod tests {
         };
         write_app(&root, "")?;
         let first = hash(&resolve(&root).await?);
-        fs::remove_dir_all(root.join("target"))?;
+        for folder in ["target", "shared"] { fs::remove_dir_all(root.join(folder))?; }
         assert_eq!(hash(&resolve(&root).await?), first);
 
         // the same files at another commit or url are another package
@@ -1436,7 +1438,7 @@ mod tests {
         write_app(&root, ", branch = \"other\"")?;
         assert!(message(resolve(&root).await).contains("Failed to fetch from file://"));
         write_app(&root, "")?;
-        fs::remove_dir_all(root.join("target/git"))?;
+        fs::remove_dir_all(root.join("shared/sources/v1/git"))?;
         assert!(message(resolve(&root).await).contains("Failed to fetch from file://"));
 
         // a branch that was deleted is not the same as an unreachable remote
@@ -1530,7 +1532,7 @@ mod tests {
         assert_eq!(locked_commits(&root)?, std::slice::from_ref(&side));
 
         // a commit that is not fetched anymore has to come from the remote
-        fs::remove_dir_all(root.join("target/git"))?;
+        fs::remove_dir_all(root.join("shared/sources/v1/git"))?;
         let new = commit(&remote)?;
         resolve_members(&root, &["other"]).await?;
         assert_eq!(locked_commits(&root)?, [new]);
@@ -1603,7 +1605,7 @@ mod tests {
         let new_url = format!("git://{}/remote", server.local_addr()?);
 
         // pretend that the last build used this server
-        let resolver = GitResolver::new(virtual_file(&root.join("target")), BTreeSet::new());
+        let resolver = GitResolver::new(test_layout(&root).git(), BTreeSet::new());
         let (old, new) = (resolver.repository(&old_url)?, resolver.repository(&new_url)?);
         fs::rename(&old.checkouts, &new.checkouts)?;
         for file in ["app/Cargo.toml", "target/ingot.lock"] {
@@ -1807,13 +1809,14 @@ mod tests {
 
         // it can also be part of the url, the submodule needs it too
         write_settings(&root, "")?;
-        fs::remove_dir_all(root.join("target"))?;
+        for folder in ["target", "shared"] { fs::remove_dir_all(root.join(folder))?; }
         write_app_with_url(&root, &format!("http://me:hid%2Fden@{address}/remote.git"))?;
         let (is_ok, output) = resolve_with(&root, &[])?;
         assert!(is_ok && output.contains(&hash), "{output}");
-        assert!(contains_text(&root.join("target/git/checkouts"), "value.txt")?);
+        assert!(contains_text(&root.join("shared/sources/v1/git/checkouts"), "value.txt")?);
         for secret in ["hid%2Fden", "hid/den"] {
             assert!(!output.contains(secret) && !contains_text(&root.join("target"), secret)?, "{output}");
+            assert!(!contains_text(&root.join("shared"), secret)?);
         }
 
         // messages about the manifest show the line with the problem
@@ -1828,7 +1831,7 @@ mod tests {
         let (is_ok, output) = resolve_with(&root, &[])?;
         assert!(!is_ok && output.contains(&format!("No access to http://{address}/remote")), "{output}");
         assert!(output.contains("Authentication failed") && !output.contains("last build"), "{output}");
-        assert!(!output.contains("wrong-one") && !contains_text(&root.join("target"), "wrong-one")?, "{output}");
+        assert!(!output.contains("wrong-one") && !contains_text(&root.join("shared"), "wrong-one")?, "{output}");
 
         fs::remove_dir_all(&root)?;
         Ok(())
@@ -1866,7 +1869,7 @@ mod tests {
         // the files are there, but the submodule fails
         write_app(&root, &format!(", rev = {hash:?}"))?;
         assert!(message(resolve(&root).await).contains("Failed to fetch"));
-        for folder in fs::read_dir(root.join("target/git/checkouts"))? {
+        for folder in fs::read_dir(root.join("shared/sources/v1/git/checkouts"))? {
             assert_eq!(fs::read_dir(folder?.path())?.count(), 0);
         }
 

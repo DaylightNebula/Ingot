@@ -2,8 +2,10 @@
 [x] Multifile compilations
 [x] Populate package hashes on build
 [x] Build from cargo deps
-[ ] Build from local deps (needs method to track if changes occured, maybe last saved time?)
-[ ] Build from git (auto pull if commit not set, use local git)
+[x] Build from local deps
+[x] Build from git (auto pull if commit not set, use local git)
+[x] Share downloads and builds between projects (~/.ingot)
+[ ] Command to delete shared builds that were not used for some time
 
 [ ] Standardized maven style remote repos
 [ ] Save builds to VirtualFile folder (default to local shared folder, can take other writable file backends like S3)

@@ -30,8 +30,9 @@ pub struct Workspace {
 /// * folder: Folder of the manifest.
 /// * has_package: Whether the manifest is a package too.
 /// * config: The `[workspace]` section.
-#[derive(Debug)]
+#[derive(Debug, Getters)]
 pub struct WorkspaceRoot {
+    #[getset(get = "pub")]
     folder: PathBuf,
     has_package: bool,
     config: WorkspaceConfig
@@ -78,10 +79,9 @@ impl Workspace {
         let folder = manifest.parent().context("Manifest has no folder")?;
         let current = fs::canonicalize(folder)?;
 
-        // a single package keeps the hash it always had, so its existing files can be reused
+        // a single package is its own workspace
         let Some(root) = WorkspaceRoot::find(&current, None)? else {
-            let mut package = Config::load(folder, None)?;
-            package.content_hash = crate::hash_bytes(&fs::read(&manifest)?);
+            let package = Config::load(folder, None)?;
             return Ok(Self {
                 folder: folder.to_path_buf(),
                 is_shared: false,
@@ -444,7 +444,7 @@ fn add_folders(folder: &Path, pattern: &str, folders: &mut Vec<PathBuf>) -> anyh
 }
 
 /// Checks if a name matches a pattern with the wildcards `*`, `?`, `[ab]`, `[a-z]` and `[!ab]`.
-fn matches_pattern(pattern: &str, name: &str) -> bool {
+pub(crate) fn matches_pattern(pattern: &str, name: &str) -> bool {
     let mut pattern = pattern.chars();
     let Some(first) = pattern.next() else { return name.is_empty() };
     if first == '*' {
@@ -498,8 +498,8 @@ fn path_between(from: &Path, to: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::{
-        BuildTarget, Builder, BuiltPackage, CompilerSettings, FeatureArgs, Layout, LockFile, Package, PackageResolver,
-        Project, resolver::test_packages::{message, test_folder, virtual_file, write_package}
+        BuildTarget, Builder, BuiltPackage, CompilerSettings, FeatureArgs, LockFile, Package, PackageResolver,
+        Project, TargetArgs, TargetRequest, BuildMode, resolver::test_packages::{message, test_folder, test_layout, write_package}
     };
 
     /// Writes the root manifest of a workspace, `keys` is everything in its `[workspace]`.
@@ -537,12 +537,29 @@ mod tests {
 
     /// Resolves packages of the workspace in a folder.
     async fn resolve(folder: &Path, packages: &PackageArgs, features: &FeatureArgs) -> anyhow::Result<Project> {
+        resolve_targets(folder, packages, features, &TargetRequest::default()).await
+    }
+
+    /// Resolves some crates of the packages of a workspace.
+    async fn resolve_targets(
+        folder: &Path,
+        packages: &PackageArgs,
+        features: &FeatureArgs,
+        targets: &TargetRequest
+    ) -> anyhow::Result<Project> {
         let workspace = load(folder.to_path_buf())?;
-        let target = workspace.folder().join("target");
-        let mut resolver = PackageResolver::new(virtual_file(&target), LockFile::default());
-        let mut project = Project::from_workspace(&workspace, packages, features, &mut resolver).await?;
+        let mut resolver = PackageResolver::new(&test_layout(workspace.folder()), LockFile::default());
+        let mut project = Project::from_workspace(&workspace, packages, features, targets, &mut resolver).await?;
         project.resolve_project(&mut resolver).await?;
         Ok(project)
+    }
+
+    /// Resolves the program that `ingot run` starts, `names` are the values of `--bin`.
+    async fn resolve_program(root: &Path, packages: &PackageArgs, names: &[&str]) -> anyhow::Result<Project> {
+        let bin = names.iter().map(|name| name.to_string()).collect();
+        let args = TargetArgs { bin, ..Default::default() };
+        let request = TargetRequest { mode: BuildMode::Run, args, ..Default::default() };
+        resolve_targets(root, packages, &enable(&[]), &request).await
     }
 
     /// Resolves and builds packages of the workspace in `root`.
@@ -553,7 +570,7 @@ mod tests {
 
     /// Creates a builder that writes to the `target` of a workspace.
     async fn builder(root: &Path) -> anyhow::Result<Builder> {
-        let layout = Layout::new(&root.join("target"), "debug");
+        let layout = test_layout(root);
         Ok(Builder::new(CompilerSettings::dev(), BuildTarget::host().await?, layout))
     }
 
@@ -667,7 +684,7 @@ mod tests {
     fn chooses_the_same_packages_as_cargo() -> anyhow::Result<()> {
         let root = test_folder("ws-choose")?;
         for name in ["a", "b", "ab"] { write_package(&root, name, "", "lib.rs", "")?; }
-        write_root(&root, "members = [\"*\"]\nexclude = [\"target\"]")?;
+        write_root(&root, "members = [\"*\"]\nexclude = [\"target\", \"shared\"]")?;
         let default = PackageArgs::default();
         assert_eq!(selected(root.clone(), &default)?, ["a", "ab", "b"]);
         assert_eq!(selected(root.join("b"), &default)?, ["b"]);
@@ -681,7 +698,7 @@ mod tests {
         }
 
         // the default members are only used in the folder of the root
-        write_root(&root, "members = [\"*\"]\nexclude = [\"target\"]\ndefault-members = [\"a*\"]")?;
+        write_root(&root, "members = [\"*\"]\nexclude = [\"target\", \"shared\"]\ndefault-members = [\"a*\"]")?;
         assert_eq!(selected(root.clone(), &default)?, ["a", "ab"]);
         assert_eq!(selected(root.join("b"), &default)?, ["b"]);
 
@@ -803,7 +820,7 @@ mod tests {
     async fn versions_do_not_depend_on_the_chosen_member() -> anyhow::Result<()> {
         // both versions are locked, so nothing is downloaded and neither one is preferred
         let root = test_folder("ws-versions")?;
-        let index = root.join("target/cargo/index");
+        let index = root.join("shared/sources/v1/crates.io/index");
         fs::create_dir_all(&index)?;
         let entry = |name: &str, version: &str| format!(
             "{{\"name\":{name:?},\"vers\":{version:?},\"deps\":[],\"cksum\":\"sum\",\"features\":{{}},\"yanked\":false}}\n"
@@ -826,13 +843,14 @@ mod tests {
         )?;
         write_root(&root, "members = [\"a\", \"b\"]")?;
         let mut locks = BTreeSet::new();
+        fs::create_dir_all(root.join("target"))?;
         for (folder, args) in [("a", choose(&[])), ("b", choose(&[])), (".", choose(&["b"])), (".", choose(&[]))] {
             fs::write(&lock_file, &lock)?;
             let workspace = load(root.join(folder))?;
             assert_eq!(workspace.folder(), &root);
             let lock = LockFile::load(&lock_file, &root.join("Cargo.lock"))?;
-            let mut resolver = PackageResolver::new(virtual_file(&root.join("target")), lock);
-            let project = Project::from_workspace(&workspace, &args, &FeatureArgs::default(), &mut resolver).await?;
+            let mut resolver = PackageResolver::new(&test_layout(&root), lock);
+            let project = Project::from_workspace(&workspace, &args, &FeatureArgs::default(), &TargetRequest::default(), &mut resolver).await?;
             for package in project.roots() {
                 let versions = package.dependencies()
                     .iter()
@@ -852,9 +870,68 @@ mod tests {
         fs::remove_file(root.join("Cargo.toml"))?;
         let workspace = load(root.join("b"))?;
         let lock = toml::from_str(&lock)?;
-        let mut resolver = PackageResolver::new(virtual_file(&root.join("target")), lock);
-        let project = Project::from_workspace(&workspace, &choose(&[]), &FeatureArgs::default(), &mut resolver).await?;
+        let mut resolver = PackageResolver::new(&test_layout(&root), lock);
+        let project = Project::from_workspace(&workspace, &choose(&[]), &FeatureArgs::default(), &TargetRequest::default(), &mut resolver).await?;
         assert_eq!(project.roots()[0].dependencies()[0].package().version().to_string(), "2.0.0");
+
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dev_dependencies_never_change_a_build() -> anyhow::Result<()> {
+        // every crate is locked, so nothing is downloaded
+        let root = test_folder("ws-dev")?;
+        let index = root.join("shared/sources/v1/crates.io/index");
+        fs::create_dir_all(&index)?;
+        fs::create_dir_all(root.join("target"))?;
+        let mut lock = "version = 1\n".to_string();
+        for (name, versions) in [("dep", &["1.0.0", "1.1.0"][..]), ("only-dev", &["1.0.0"])] {
+            let mut entries = String::new();
+            for version in versions {
+                entries += &format!(
+                    "{{\"name\":{name:?},\"vers\":{version:?},\"deps\":[],\"cksum\":\"sum\",\"features\":{{\"x\":[]}},\"yanked\":false}}\n"
+                );
+                lock += &format!("[[package]]\nname = {name:?}\nversion = {version:?}\nchecksum = \"sum\"\n");
+            }
+            fs::write(index.join(name), entries)?;
+        }
+
+        // the tests of `lib` need `app`, which depends on it, and those of `app` need an older version
+        let dependencies = "[dependencies]\ndep = \"1\"\nlib = { path = \"../lib\" }\n\
+            [dev-dependencies]\ndep = { version = \"=1.0.0\", features = [\"x\"] }";
+        write_package(&root, "app", dependencies, "main.rs", "")?;
+        fs::write(root.join("app/src/lib.rs"), "")?;
+        write_package(&root, "lib", "[dev-dependencies]\napp = { path = \"../app\" }\nonly-dev = \"1\"", "lib.rs", "")?;
+        write_root(&root, "members = [\"app\", \"lib\"]")?;
+
+        // building and testing select the same versions, only tests use the other dependencies and features
+        let workspace = load(root.clone())?;
+        let lock_file = root.join("target/ingot.lock");
+        let mut locks = BTreeSet::new();
+        for (mode, expected) in [
+            (BuildMode::Build, vec!["dep 1.0.0 []", "lib 0.1.0 []"]),
+            (BuildMode::Test, vec!["dep 1.0.0 [\"x\"]", "dep 1.0.0 [\"x\"]", "lib 0.1.0 []"])
+        ] {
+            fs::write(&lock_file, &lock)?;
+            let mut resolver = PackageResolver::new(&test_layout(&root), toml::from_str(&lock)?);
+            let request = TargetRequest { mode, ..Default::default() };
+            let project = Project::from_workspace(&workspace, &choose(&["app"]), &enable(&[]), &request, &mut resolver).await?;
+            let mut found = Vec::new();
+            for dependency in project.roots()[0].dependencies() {
+                let (id, (features, needed)) = (dependency.package(), resolver.selection(dependency.package())?);
+                found.push(format!("{} {} {:?}", id.name(), id.version(), features));
+
+                // `lib` was not chosen, so its own tests do not matter
+                assert!(needed.is_empty(), "{needed:?}");
+            }
+            found.sort();
+            assert_eq!(found.iter().map(|text| text.replace('{', "[").replace('}', "]")).collect::<Vec<_>>(), expected);
+            resolver.save_lock(&lock_file)?;
+            locks.insert(fs::read_to_string(&lock_file)?);
+        }
+        assert_eq!(locks.len(), 1);
+        assert!(locks.iter().all(|lock| lock.contains("only-dev") && !lock.contains("1.1.0")), "{locks:?}");
 
         fs::remove_dir_all(&root)?;
         Ok(())
@@ -863,7 +940,7 @@ mod tests {
     #[tokio::test]
     async fn features_are_only_combined_between_chosen_packages() -> anyhow::Result<()> {
         let root = test_folder("ws-features")?;
-        write_root(&root, "members = [\"*\"]\nexclude = [\"target\"]")?;
+        write_root(&root, "members = [\"*\"]\nexclude = [\"target\", \"shared\"]")?;
         write_package(
             &root,
             "lib",
@@ -908,7 +985,7 @@ mod tests {
     #[tokio::test]
     async fn members_are_built_once_and_in_order() -> anyhow::Result<()> {
         let root = test_folder("ws-order")?;
-        write_root(&root, "members = [\"*\"]\nexclude = [\"target\"]")?;
+        write_root(&root, "members = [\"*\"]\nexclude = [\"target\", \"shared\"]")?;
         let manifest = "[dependencies]\nz-macro = { path = \"../z-macro\" }";
         write_package(&root, "a", manifest, "main.rs", "fn main() { println!(\"{}\", z_macro::two!()); }")?;
         write_package(&root, "b", manifest, "lib.rs", "pub fn b() -> u8 { z_macro::two!() }")?;
@@ -936,7 +1013,7 @@ mod tests {
             assert_eq!((&again[0].file, again[0].is_new), (&before.file, false));
         }
         for name in ["b", "z-macro"] {
-            assert_eq!(fs::read_dir(root.join("target/debug/deps").join(name))?.count(), 1);
+            assert_eq!(fs::read_dir(root.join("target/ingot/v1/units").join(name))?.count(), 1);
             assert!(!root.join(name).join("target").exists());
         }
 
@@ -954,18 +1031,23 @@ mod tests {
     #[tokio::test]
     async fn only_a_single_program_can_run() -> anyhow::Result<()> {
         let root = test_folder("ws-run")?;
-        write_root(&root, "members = [\"*\"]\nexclude = [\"target\"]")?;
+        write_root(&root, "members = [\"*\"]\nexclude = [\"target\", \"shared\"]")?;
         write_package(&root, "a", "", "main.rs", "fn main() {}")?;
         write_package(&root, "lib", "", "lib.rs", "")?;
-        let project = resolve(&root, &choose(&[]), &enable(&[])).await?.select_program()?;
+        let project = resolve_program(&root, &choose(&[]), &[]).await?;
         assert_eq!(project.roots().len(), 1);
         assert_eq!(project.roots()[0].name(), "a");
 
-        let error = message(resolve(&root, &choose(&["lib"]), &enable(&[])).await?.select_program());
+        let error = message(resolve_program(&root, &choose(&["lib"]), &[]).await);
         assert!(error.contains("Cannot run [\"lib\"]"), "{error}");
         write_package(&root, "b", "", "main.rs", "fn main() {}")?;
-        let error = message(resolve(&root, &choose(&[]), &enable(&[])).await?.select_program());
+        let error = message(resolve_program(&root, &choose(&[]), &[]).await);
         assert!(error.contains("one of [\"a\", \"b\"]"), "{error}");
+
+        // a named program or a default is enough
+        assert_eq!(resolve_program(&root, &choose(&[]), &["b"]).await?.roots()[0].name(), "b");
+        write_package(&root, "a", "default-run = \"a\"", "main.rs", "fn main() {}")?;
+        assert_eq!(resolve_program(&root, &choose(&[]), &[]).await?.roots()[0].name(), "a");
 
         fs::remove_dir_all(&root)?;
         Ok(())
