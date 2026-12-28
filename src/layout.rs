@@ -89,7 +89,7 @@ impl Layout {
         if kind == TargetKind::Example { self.outputs.join("examples") } else { self.outputs.clone() }
     }
 
-    /// Gets the record of a compiled program, which has a fixed place in `programs`.
+    /// Gets the record of a program or library in `programs`, these have a fixed place.
     ///
     /// # Parameters
     /// * kind: What the program is for.
@@ -97,9 +97,17 @@ impl Layout {
     pub fn program_record(&self, kind: TargetKind, name: &str) -> PathBuf {
         let profile = self.outputs.file_name().unwrap_or_default().to_string_lossy();
         let folder = self.project_store.join("programs");
-        let folder = if kind == TargetKind::Example { folder.join("examples") } else { folder };
+        let folder = match kind {
+            TargetKind::Example => folder.join("examples"),
+            TargetKind::Lib => folder.join("libraries"),
+            _ => folder
+        };
         folder.join(format!("{profile}-{name}.json"))
     }
+
+    /// Gets the folder where rustc saves what it needs to compile local packages faster.  Only the project uses
+    /// this, it is never shared.
+    pub fn incremental(&self) -> PathBuf { self.project_store.join("incremental") }
 
     /// Gets the folder that integration tests and benchmarks can use for their own files.
     pub fn test_files(&self) -> PathBuf { self.outputs.with_file_name("tmp") }

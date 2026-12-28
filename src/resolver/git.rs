@@ -21,6 +21,9 @@ const FIRST_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to wait for a sign-in if there is no terminal, since probably nobody can answer.
 const UNATTENDED_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Ref that has the commit of an index, it is replaced whenever a newer one is fetched.
+const INDEX_REF: &str = "refs/ingot/index";
+
 /// How long git has to be silent before its messages are shown.  It may be waiting for the user, all
 /// other messages are only shown if git fails.
 const MESSAGE_DELAY: Duration = Duration::from_secs(1);
@@ -68,6 +71,7 @@ pub struct GitResolver {
 /// * database: Bare repository with every commit that was fetched.
 /// * checkouts: Folder with the files of each used commit.
 /// * lock: Locked while the database is changed.
+#[derive(Clone)]
 struct Repository {
     source_url: String,
     url: String,
@@ -75,6 +79,18 @@ struct Repository {
     database: PathBuf,
     checkouts: PathBuf,
     lock: PathBuf
+}
+
+/// The index of a registry in a git repository.  Its files are read from the database, so there is no
+/// checkout.
+///
+/// Fields:
+/// * repository: Repository of the index.
+/// * commit: Commit that is used.
+#[derive(Clone)]
+pub struct GitIndex {
+    repository: Repository,
+    commit: String
 }
 
 /// The files of a commit.
@@ -333,27 +349,37 @@ impl GitResolver {
             .collect()
     }
 
-    /// Checks a url and finds the folders of its repository.
-    fn repository(&self, url: &str) -> anyhow::Result<Repository> {
+    /// Gets the commit of the last build without looking for a newer one or fetching anything.
+    ///
+    /// Returns the id of the repository and the commit, which stays in the lock file.
+    ///
+    /// # Parameters
+    /// * url: Url of the repository.
+    /// * reference: Which commit to use.
+    ///
+    /// # Errors
+    /// * The url cannot be used.
+    /// * There is no commit of the last build, and `reference` is not a full hash.
+    pub fn locked_commit(&mut self, url: &str, reference: &GitReference) -> anyhow::Result<(String, String)> {
         let id = repository_id(url)?;
-
-        // the name is only there to help people who look into the folder
-        let name = id
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_', "_");
-        let folder = format!("{name}-{}", &hash_bytes(id.as_bytes())[..16]);
-
-        Ok(Repository {
-            source_url: url.to_string(),
-            url: hide_credentials(url),
-            id,
-            database: self.folder.join("db").join(&folder),
-            checkouts: self.folder.join("checkouts").join(&folder),
-            lock: self.folder.join("locks").join(&folder)
-        })
+        let key = (id.clone(), reference.clone());
+        let locked = || self.locked
+            .iter()
+            .find(|locked| locked.url == id && locked.reference == reference.to_string())
+            .map(|locked| locked.commit.clone());
+        let commit = match reference {
+            GitReference::Commit(hash) if is_full_hash(hash) => hash.to_ascii_lowercase(),
+            _ => locked().with_context(|| format!(
+                "The commit of {id} ({reference}) is not known, vendored git packages need a Cargo.lock or ingot.lock"
+            ))?
+        };
+        self.requested.insert(key.clone());
+        self.commits.insert(key, commit.clone());
+        Ok((id, commit))
     }
+
+    /// Checks a url and finds the folders of its repository.
+    fn repository(&self, url: &str) -> anyhow::Result<Repository> { Repository::new(&self.folder, url) }
 
     /// Finds the commit of a reference and checks it out, if this did not happen yet.
     ///
@@ -429,7 +455,96 @@ impl GitResolver {
     }
 }
 
+impl GitIndex {
+    /// Opens the index of a registry, and fetches it if necessary.
+    ///
+    /// # Parameters
+    /// * folder: Folder that indexes are saved to.
+    /// * url: Url of the repository.
+    /// * needs_latest: Whether the remote has to be asked for a newer commit.  Otherwise the one that was
+    ///   fetched last is used, if there is one.
+    ///
+    /// # Errors
+    /// * The url cannot be used, or git is not installed.
+    /// * The repository is empty, cannot be reached or the user has no access.
+    pub async fn open(folder: &Path, url: &str, needs_latest: bool) -> anyhow::Result<Self> {
+        let repository = Repository::new(folder, url)?;
+        repository.create_database().await?;
+        let commit = match repository.index_commit().await {
+            Some(commit) if !needs_latest => commit,
+            _ => repository.load_index().await?
+        };
+        Ok(Self { repository, commit })
+    }
+
+    /// Reads a file, `None` if it does not exist.
+    ///
+    /// # Parameters
+    /// * path: Path of the file in the repository.
+    ///
+    /// # Errors
+    /// * Git cannot be started.
+    pub async fn read(&self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let output = self.repository
+            .command(&self.repository.database)
+            .args(["--git-dir=.", "cat-file", "blob", &format!("{}:{path}", self.commit)])
+            .output()
+            .await
+            .map_err(start_error)?;
+        Ok(output.status.success().then_some(output.stdout))
+    }
+}
+
 impl Repository {
+    /// Checks a url and finds the folders of its repository below `folder`.
+    fn new(folder: &Path, url: &str) -> anyhow::Result<Self> {
+        let id = repository_id(url)?;
+
+        // the name is only there to help people who look into the folder
+        let name = id
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_', "_");
+        let name = format!("{name}-{}", &hash_bytes(id.as_bytes())[..16]);
+
+        Ok(Repository {
+            source_url: url.to_string(),
+            url: hide_credentials(url),
+            id,
+            database: folder.join("db").join(&name),
+            checkouts: folder.join("checkouts").join(&name),
+            lock: folder.join("locks").join(&name)
+        })
+    }
+
+    /// Gets the commit of an index that was fetched last.
+    async fn index_commit(&self) -> Option<String> {
+        let output = self
+            .run(&self.database, &["--git-dir=.", "rev-parse", "--verify", "--quiet", INDEX_REF])
+            .await
+            .ok()?;
+        Some(output.trim().to_string()).filter(|commit| is_full_hash(commit))
+    }
+
+    /// Fetches the latest commit of an index, which is the one the remote uses by default.
+    async fn load_index(&self) -> anyhow::Result<String> {
+        let args = ["--git-dir=.", "ls-remote", "--", &self.url, "HEAD"];
+        let refs = RemoteRefs::parse(&self.query(&args, FIRST_QUERY_TIMEOUT).await?);
+        let latest = refs.commits
+            .get("HEAD")
+            .with_context(|| format!("The index {} has no commits", self.id))?;
+
+        // another build may have fetched it already
+        let _lock = FileLock::exclusive(&self.lock, &self.id).await?;
+        if self.index_commit().await.as_ref() == Some(latest) { return Ok(latest.clone()) }
+        eprintln!("Fetching the index {}", self.id);
+        self.fetch(&[&format!("+HEAD:{INDEX_REF}")]).await?;
+        self.index_commit()
+            .await
+            .with_context(|| format!("The index {} was not fetched", self.id))
+    }
+
     /// Finds the full hash of a commit from a full or short one, fetches it if necessary.
     async fn load_hash(&self, hash: &str) -> anyhow::Result<Option<String>> {
         // a finished checkout needs nothing else, not even git
@@ -824,7 +939,13 @@ fn ref_names(reference: &GitReference) -> anyhow::Result<Vec<String>> {
 /// Checks a url and removes differences that do not matter, with the same rules as cargo.
 ///
 /// Also accepts `user@host:path`, which git uses for ssh.  The result never has a password.
-fn repository_id(url: &str) -> anyhow::Result<String> {
+///
+/// # Parameters
+/// * url: Url from a manifest or a config file.
+///
+/// # Errors
+/// * The url is not valid, or its protocol is not supported.
+pub(crate) fn repository_id(url: &str) -> anyhow::Result<String> {
     let url = hide_credentials(url);
     // split it into everything before the host, the host and the path
     let (protocol, separator, rest) = match url.split_once("://") {

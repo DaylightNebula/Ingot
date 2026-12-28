@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt, path::PathBuf};
+use std::{collections::BTreeMap, env::consts::{DLL_PREFIX, DLL_SUFFIX}, fmt, path::PathBuf};
 
 use derive_more::Constructor;
 use getset::{CopyGetters, Getters, MutGetters, Setters};
@@ -160,16 +160,57 @@ pub enum DependencyKind {
     Normal, Build, Dev
 }
 
-/// What kind of package is this?  Options: a normal library, a rlib,
-/// a proc macro or a cdylib.  Executable packages are the root and
-/// do not need to worry about this kind of package resolution.
+/// What kind of file is a crate compiled to?
+///
+/// Variants:
+/// * Bin: A program.
+/// * Lib: A library for other crates, the default.
+/// * Rlib: The same.
+/// * ProcMacro: A macro that rustc loads.
+/// * Dylib: A dynamic library for other crates.
+/// * Cdylib: A dynamic library for programs in other languages.
+/// * Staticlib: A static library for programs in other languages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum PackageType {
     Bin,
     Lib,
     Rlib,
     ProcMacro,
-    Cdylib
+    Dylib,
+    Cdylib,
+    Staticlib
+}
+
+impl PackageType {
+    /// Finds a type by its name in a manifest.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "bin" => Self::Bin,
+            "lib" => Self::Lib,
+            "rlib" => Self::Rlib,
+            "proc-macro" => Self::ProcMacro,
+            "dylib" => Self::Dylib,
+            "cdylib" => Self::Cdylib,
+            "staticlib" => Self::Staticlib,
+            _ => return None
+        })
+    }
+
+    /// Checks if other crates can use a file of this type.
+    pub fn is_linkable(self) -> bool { matches!(self, Self::Lib | Self::Rlib | Self::ProcMacro | Self::Dylib) }
+
+    /// Gets the name cargo and rustc give a library.
+    ///
+    /// # Parameters
+    /// * crate_name: Name of the crate in code.
+    pub fn library_file(self, crate_name: &str) -> String {
+        match self {
+            Self::Bin | Self::Lib | Self::Rlib => format!("lib{crate_name}.rlib"),
+            Self::Staticlib if cfg!(target_env = "msvc") => format!("{crate_name}.lib"),
+            Self::Staticlib => format!("lib{crate_name}.a"),
+            Self::ProcMacro | Self::Dylib | Self::Cdylib => format!("{DLL_PREFIX}{crate_name}{DLL_SUFFIX}")
+        }
+    }
 }
 
 /// What edition of rust are we using for this package?
@@ -194,13 +235,32 @@ pub enum OptLevel {
     S, Z
 }
 
-/// How much debug information do we need?  None, line tables, or
-/// full debug information.
+/// How much debug information do we need?
+///
+/// Variants:
+/// * None: Nothing.
+/// * LineDirectives: Only lines, for profilers of graphics cards.
+/// * LineTables: Files and lines for backtraces.
+/// * Limited: Everything except types and variables.
+/// * Full: Everything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum DebugInfo {
     None,
+    LineDirectives,
     LineTables,
+    Limited,
     Full
+}
+
+/// Where is the debug information of a program?
+///
+/// Variants:
+/// * Off: In the program.
+/// * Packed: In a single file or folder next to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum SplitDebugInfo {
+    Off,
+    Packed
 }
 
 /// Should a panic abort or unwind?
@@ -210,10 +270,19 @@ pub enum PanicStrategy {
     Abort
 }
 
-/// What LTO optimizations should be used?  None, thin or flat.
+/// What LTO optimizations should be used?
+///
+/// Variants:
+/// * None: Nothing, not even between the parts of a crate.
+/// * Local: Between the parts of a crate, this is the default.
+/// * Bitcode: The same, but a program that uses the crate can optimize it further.
+/// * Thin: Between all crates, faster to compile than `Flat`.
+/// * Flat: Between all crates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum Lto {
     None,
+    Local,
+    Bitcode,
     Thin,
     Flat
 }

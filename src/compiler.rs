@@ -2,12 +2,11 @@ use std::{collections::BTreeMap, path::PathBuf, str::FromStr};
 
 use anyhow::Context;
 use cargo_platform::{Cfg, Platform};
-use derive_more::Constructor;
-use getset::{CopyGetters, Getters};
+use getset::{CopyGetters, Getters, Setters};
 use serde::Serialize;
 use tokio::process::Command;
 
-use crate::{DebugInfo, Edition, Lto, OptLevel, Package, PackageType, PanicStrategy, Strip, Target};
+use crate::{CompilerFlags, DebugInfo, Edition, Lto, OptLevel, FLAG_SEPARATOR, Package, PackageType, PanicStrategy, Purpose, SplitDebugInfo, Strip, Target, TargetKind};
 
 /// A crate of a package, and how it is compiled.
 ///
@@ -15,51 +14,156 @@ use crate::{DebugInfo, Edition, Lto, OptLevel, Package, PackageType, PanicStrate
 /// * target: Crate to compile.
 /// * is_test: Whether to compile its tests or benchmarks.
 /// * is_root: Whether only the user needs the file, for example a program or a test.
+/// * is_goal: Whether the user asked for the crate, then all of its types are compiled.
+/// * purpose: What the crate is compiled for, decides its settings and which dependencies it uses.
 #[derive(Debug, Clone, Copy)]
 pub struct CrateSource<'a> {
     pub target: &'a Target,
     pub is_test: bool,
-    pub is_root: bool
+    pub is_root: bool,
+    pub is_goal: bool,
+    pub purpose: Purpose
+}
+
+impl CrateSource<'_> {
+    /// Gets the kinds of files to compile.  Other crates only need the first one.
+    pub fn crate_types(&self) -> &[PackageType] {
+        let types = &self.target.crate_types;
+        if self.is_goal && !self.is_test { types } else { &types[..1] }
+    }
 }
 
 /// A representation of how we are telling rustc to build a package.  Includes
 /// all information the compiler may need to know like optimization info, debug
 /// settings, lto, and the panic strategy.
-#[derive(Constructor, Getters, CopyGetters, Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+///
+/// Fields:
+/// * prefix: Folder in `target` for finished programs.
+/// * opt_level: How much the code is optimized.
+/// * debug_info: Amount of debug information.
+/// * split_debug_info: Where the debug information is, the default of rustc if it is `None`.
+/// * panic: What a panic does.
+/// * strip: What is removed from finished programs.
+/// * lto: Optimizations across crates.
+/// * codegen_units: How many parts a crate is split into, the default of rustc if it is `None`.
+/// * debug_assertions: Whether `debug_assert!` is checked.
+/// * overflow_checks: Whether math that overflows panics.
+/// * incremental: Whether results of the last build are used to compile faster.
+/// * rpath: Whether programs save where their dynamic libraries are.
+/// * prefer_dynamic: Whether the standard library is linked dynamically.
+#[derive(Getters, CopyGetters, Setters, Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct CompilerSettings {
     #[serde(skip)]
     #[getset(get = "pub")]
     prefix: String,
-    #[getset(get_copy = "pub")]
+    #[getset(get_copy = "pub", set = "pub")]
     opt_level: OptLevel,
-    #[getset(get_copy = "pub")]
+    #[getset(get_copy = "pub", set = "pub")]
     debug_info: DebugInfo,
-    #[getset(get_copy = "pub")]
+    #[getset(get_copy = "pub", set = "pub")]
+    split_debug_info: Option<SplitDebugInfo>,
+    #[getset(get_copy = "pub", set = "pub")]
     panic: PanicStrategy,
-    #[getset(get_copy = "pub")]
+    #[getset(get_copy = "pub", set = "pub")]
     strip: Strip,
-    #[getset(get_copy = "pub")]
+    #[getset(get_copy = "pub", set = "pub")]
     lto: Lto,
-    #[getset(get_copy = "pub")]
-    codegen_units: u32,
-    #[getset(get_copy = "pub")]
+    #[getset(get_copy = "pub", set = "pub")]
+    codegen_units: Option<u32>,
+    #[getset(get_copy = "pub", set = "pub")]
     debug_assertions: bool,
-    #[getset(get_copy = "pub")]
-    overflow_checks: bool
+    #[getset(get_copy = "pub", set = "pub")]
+    overflow_checks: bool,
+    #[getset(get_copy = "pub", set = "pub")]
+    incremental: bool,
+    #[getset(get_copy = "pub", set = "pub")]
+    rpath: bool,
+    prefer_dynamic: bool
 }
 
 impl CompilerSettings {
+    /// Gets the defaults of cargo's `dev` profile.
     pub fn dev() -> Self {
         Self {
             prefix: "debug".to_string(),
             opt_level: OptLevel::L0,
             debug_info: DebugInfo::Full,
+            split_debug_info: None,
             panic: PanicStrategy::Unwind,
             strip: Strip::None,
-            lto: Lto::None,
-            codegen_units: 1,
+            lto: Lto::Local,
+            codegen_units: None,
             debug_assertions: true,
-            overflow_checks: true
+            overflow_checks: true,
+            incremental: true,
+            rpath: false,
+            prefer_dynamic: false
+        }
+    }
+
+    /// Gets the defaults of cargo's `release` profile.
+    pub fn release() -> Self {
+        Self {
+            prefix: "release".to_string(),
+            opt_level: OptLevel::L3,
+            debug_info: DebugInfo::None,
+            debug_assertions: false,
+            overflow_checks: false,
+            incremental: false,
+            ..Self::dev()
+        }
+    }
+
+    /// Uses another folder in `target` for finished programs.
+    ///
+    /// # Parameters
+    /// * prefix: Name of the folder.
+    pub fn with_prefix(mut self, prefix: &str) -> Self {
+        self.prefix = prefix.to_string();
+        self
+    }
+
+    /// Removes everything that makes no difference for a crate, so more builds can use the same file.
+    ///
+    /// # Parameters
+    /// * package: Package the crate belongs to.
+    /// * source: Crate to compile.
+    pub fn for_crate(mut self, package: &Package, source: &CrateSource) -> Self {
+        let types = source.crate_types();
+        let is_library = !source.is_test && types.iter().all(|kind| matches!(kind, PackageType::Lib | PackageType::Rlib));
+        let can_optimize = source.is_test || types
+            .iter()
+            .all(|kind| matches!(kind, PackageType::Bin | PackageType::Cdylib | PackageType::Staticlib));
+        if is_library {
+            // only the program is linked
+            self.strip = Strip::None;
+            self.rpath = false;
+        }
+        if !can_optimize && matches!(self.lto, Lto::Thin | Lto::Flat) { self.lto = Lto::Bitcode; }
+
+        // the linker saves the paths of its inputs and output, dependents need neither
+        let is_script = source.target.kind == TargetKind::Script;
+        let is_macro = source.target.crate_type == PackageType::ProcMacro;
+        if is_macro && !source.is_root || is_script { self.debug_info = DebugInfo::None; }
+
+        // a program can only use several dynamic libraries if they share the standard library
+        self.prefer_dynamic = !source.is_goal && !source.is_test && types.contains(&PackageType::Dylib);
+
+        // published packages never change, and rustc cannot combine this with optimizations across crates
+        let has_lto = matches!(self.lto, Lto::Thin | Lto::Flat);
+        self.incremental &= package.is_local() && !has_lto;
+        self
+    }
+
+    /// Gets the optimization level like manifests and build scripts write it.
+    pub fn opt_level_name(&self) -> &'static str {
+        match self.opt_level {
+            OptLevel::L0 => "0",
+            OptLevel::L1 => "1",
+            OptLevel::L2 => "2",
+            OptLevel::L3 => "3",
+            OptLevel::S => "s",
+            OptLevel::Z => "z"
         }
     }
 
@@ -81,7 +185,11 @@ impl CompilerSettings {
     ) -> Command {
         let target_crate = source.target;
         let kind = match (source.is_test, target_crate.harness) {
-            (false, _) => vec!["--crate-type", crate_type_name(target_crate.crate_type)],
+            (false, _) => source
+                .crate_types()
+                .iter()
+                .flat_map(|crate_type| ["--crate-type", crate_type_name(*crate_type)])
+                .collect(),
             (true, true) => vec!["--test"],
             (true, false) => vec!["--cfg", "test"]
         };
@@ -110,17 +218,11 @@ impl CompilerSettings {
 
     /// Translates these settings into rustc codegen arguments.
     fn codegen_args(&self) -> Vec<String> {
-        let opt_level = match self.opt_level {
-            OptLevel::L0 => "0",
-            OptLevel::L1 => "1",
-            OptLevel::L2 => "2",
-            OptLevel::L3 => "3",
-            OptLevel::S => "s",
-            OptLevel::Z => "z"
-        };
         let debug_info = match self.debug_info {
             DebugInfo::None => "none",
+            DebugInfo::LineDirectives => "line-directives-only",
             DebugInfo::LineTables => "line-tables-only",
+            DebugInfo::Limited => "limited",
             DebugInfo::Full => "full"
         };
         let panic = match self.panic {
@@ -132,22 +234,33 @@ impl CompilerSettings {
             Strip::DebugInfo => "debuginfo",
             Strip::Symbols => "symbols"
         };
-        let lto = match self.lto {
-            Lto::None => "off",
-            Lto::Thin => "thin",
-            Lto::Flat => "fat"
+
+        // without bitcode crates are smaller, only programs with `lto` need it
+        let lto: &[&str] = match self.lto {
+            Lto::None => &["-Clto=off", "-Cembed-bitcode=no"],
+            Lto::Local => &["-Cembed-bitcode=no"],
+            Lto::Bitcode => &[],
+            Lto::Thin => &["-Clto=thin"],
+            Lto::Flat => &["-Clto=fat"]
         };
 
-        vec![
-            format!("-Copt-level={opt_level}"),
+        let mut args = vec![
+            format!("-Copt-level={}", self.opt_level_name()),
             format!("-Cdebuginfo={debug_info}"),
             format!("-Cpanic={panic}"),
             format!("-Cstrip={strip}"),
-            format!("-Clto={lto}"),
-            format!("-Ccodegen-units={}", self.codegen_units),
             format!("-Cdebug-assertions={}", self.debug_assertions),
             format!("-Coverflow-checks={}", self.overflow_checks)
-        ]
+        ];
+        args.extend(lto.iter().map(|arg| arg.to_string()));
+        if let Some(split) = self.split_debug_info {
+            let split = if split == SplitDebugInfo::Off { "off" } else { "packed" };
+            args.push(format!("-Csplit-debuginfo={split}"));
+        }
+        if let Some(units) = self.codegen_units { args.push(format!("-Ccodegen-units={units}")); }
+        if self.prefer_dynamic { args.push("-Cprefer-dynamic".to_string()); }
+        if self.rpath { args.push("-Crpath=yes".to_string()); }
+        args
     }
 }
 
@@ -174,7 +287,9 @@ pub fn crate_type_name(crate_type: PackageType) -> &'static str {
         PackageType::Lib => "lib",
         PackageType::Rlib => "rlib",
         PackageType::ProcMacro => "proc-macro",
-        PackageType::Cdylib => "cdylib"
+        PackageType::Dylib => "dylib",
+        PackageType::Cdylib => "cdylib",
+        PackageType::Staticlib => "staticlib"
     }
 }
 
@@ -186,12 +301,14 @@ pub fn crate_type_name(crate_type: PackageType) -> &'static str {
 /// * raw_cfgs: The same cfgs as rustc prints them.
 /// * version: Full output of `rustc -vV`.
 /// * sysroot: Folder of the toolchain.
+/// * flags: Settings of the user for every rustc command.
 pub struct BuildTarget {
     triple: String,
     cfgs: Vec<Cfg>,
     raw_cfgs: String,
     version: String,
-    sysroot: PathBuf
+    sysroot: PathBuf,
+    flags: CompilerFlags
 }
 
 impl BuildTarget {
@@ -208,15 +325,39 @@ impl BuildTarget {
             .context("rustc did not report a host target")?
             .to_string();
         let raw_cfgs = run_rustc(&["--print", "cfg"]).await?;
-        let cfgs = raw_cfgs
-            .lines()
-            .map(Cfg::from_str)
-            .collect::<Result<_, _>>()
-            .context("Failed to parse the cfgs of rustc")?;
+        let cfgs = parse_cfgs(&raw_cfgs)?;
         let sysroot = run_rustc(&["--print", "sysroot"]).await?;
 
-        Ok(Self { triple, cfgs, raw_cfgs, version, sysroot: sysroot.trim_end().into() })
+        Ok(Self { triple, cfgs, raw_cfgs, version, sysroot: sysroot.trim_end().into(), flags: CompilerFlags::default() })
     }
+
+    /// Uses flags of the user, these can also change the cfgs of the target.
+    ///
+    /// # Parameters
+    /// * flags: Flags for every rustc command.
+    ///
+    /// # Errors
+    /// * rustc does not accept the flags.
+    pub async fn with_flags(mut self, flags: CompilerFlags) -> anyhow::Result<Self> {
+        if !flags.rustflags.is_empty() {
+            let mut args = vec!["--print", "cfg"];
+            args.extend(flags.rustflags.iter().map(String::as_str));
+            self.raw_cfgs = run_rustc(&args).await.context("Failed to use the rustflags")?;
+            self.cfgs = parse_cfgs(&self.raw_cfgs)?;
+        }
+        self.flags = flags;
+        Ok(self)
+    }
+
+    /// Gets the name of the target.
+    pub fn triple(&self) -> &str { &self.triple }
+
+    /// Gets the flags of the user for every rustc command.
+    pub fn flags(&self) -> &CompilerFlags { &self.flags }
+
+    /// Gets every cfg of the target as rustc prints it.  Some flags depend on the processor of this machine,
+    /// which is only visible here.
+    pub fn raw_cfgs(&self) -> &str { &self.raw_cfgs }
 
     /// Gets the full output of `rustc -vV`.
     pub fn version(&self) -> &str { &self.version }
@@ -255,7 +396,9 @@ impl BuildTarget {
             })
             .collect::<BTreeMap<_, _>>();
 
+        env.extend(self.flags.linker.iter().map(|linker| ("RUSTC_LINKER".to_string(), linker.display().to_string())));
         env.extend([
+            ("CARGO_ENCODED_RUSTFLAGS".to_string(), self.flags.rustflags.join(&FLAG_SEPARATOR.to_string())),
             ("TARGET".to_string(), self.triple.clone()),
             ("HOST".to_string(), self.triple.clone()),
             ("RUSTC".to_string(), self.rustc().display().to_string()),
@@ -279,6 +422,14 @@ impl BuildTarget {
     }
 }
 
+/// Parses the cfgs that rustc prints.
+fn parse_cfgs(cfgs: &str) -> anyhow::Result<Vec<Cfg>> {
+    cfgs.lines()
+        .map(Cfg::from_str)
+        .collect::<Result<_, _>>()
+        .context("Failed to parse the cfgs of rustc")
+}
+
 /// Runs rustc and returns what it prints.
 async fn run_rustc(args: &[&str]) -> anyhow::Result<String> {
     let output = Command::new("rustc")
@@ -286,7 +437,8 @@ async fn run_rustc(args: &[&str]) -> anyhow::Result<String> {
         .output()
         .await
         .context("Failed to start rustc, is it installed and on your PATH?")?;
-    anyhow::ensure!(output.status.success(), "rustc {args:?} failed with {}", output.status);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    anyhow::ensure!(output.status.success(), "rustc {args:?} failed with {}\n{errors}", output.status);
 
     String::from_utf8(output.stdout).context("rustc printed invalid UTF-8")
 }

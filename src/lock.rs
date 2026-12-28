@@ -1,10 +1,11 @@
 use std::{collections::BTreeSet, fs, path::Path};
 
 use anyhow::Context;
+use reqwest::Url;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
-use crate::{PackageSource, hash_bytes, registry_source, rename, temporary_path};
+use crate::{GitReference, PackageSource, hash_bytes, registry_source, rename, repository_id, temporary_path};
 
 /// Version of the lock file format, other versions are ignored and replaced.
 const LOCK_VERSION: u32 = 1;
@@ -80,7 +81,7 @@ impl LockFile {
     /// Loads the lock file of a project.
     ///
     /// Starts from `Cargo.lock` instead if there is no usable lock file, or if `Cargo.lock` changed
-    /// since the lock file was created.
+    /// since the lock file was created.  Its git commits replace the ones of the last build.
     ///
     /// # Parameters
     /// * path: Lock file of ingot.
@@ -99,7 +100,7 @@ impl LockFile {
             .ok()
             .and_then(|content| toml::from_str::<Self>(&content).ok())
             .filter(|lock| lock.version == LOCK_VERSION);
-        let commits = match existing {
+        let mut commits = match existing {
             Some(lock) if cargo_hash.is_none() || lock.cargo_lock == cargo_hash => return Ok(lock),
             existing => existing.map(|lock| lock.commits).unwrap_or_default()
         };
@@ -107,6 +108,10 @@ impl LockFile {
         // otherwise take every package of a supported registry from cargo's
         let cargo: CargoLock = toml::from_str(&cargo_content.unwrap_or_default())
             .with_context(|| format!("Failed to parse {cargo_lock:?}"))?;
+        for commit in cargo.package.iter().filter_map(|package| parse_git_source(package.source.as_ref()?)) {
+            commits.retain(|known| (&known.url, &known.reference) != (&commit.url, &commit.reference));
+            commits.insert(commit);
+        }
         let packages = cargo.package
             .into_iter()
             .filter_map(|CargoLockPackage { name, version, source, checksum }| {
@@ -183,6 +188,27 @@ impl LockedPackage {
     }
 }
 
+/// Reads the commit of a git source in `Cargo.lock`, like `git+https://host/path?branch=name#hash`.
+fn parse_git_source(source: &str) -> Option<LockedCommit> {
+    let mut url = Url::parse(source.strip_prefix("git+")?).ok()?;
+    let commit = url.fragment()?.to_string();
+    let reference = url
+        .query_pairs()
+        .find_map(|(key, value)| match &*key {
+            "branch" => Some(GitReference::Branch(value.into_owned())),
+            "tag" => Some(GitReference::Tag(value.into_owned())),
+            "rev" => Some(GitReference::Commit(value.into_owned())),
+            _ => None
+        })
+        .unwrap_or_default();
+
+    // a full hash never changes, so it is not saved
+    if reference == GitReference::Commit(commit.clone()) { return None }
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(LockedCommit { url: repository_id(url.as_str()).ok()?, reference: reference.to_string(), commit })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -254,6 +280,26 @@ mod tests {
     }
 
     #[test]
+    fn git_commits_of_cargo_are_known() {
+        let parse = |rest: &str| parse_git_source(&format!("git+https://github.com/A/B.git{rest}"));
+        for (rest, reference) in [
+            ("#abc", "default branch"),
+            ("?branch=a%2Fb#abc", "branch a/b"),
+            ("?tag=v1#abc", "tag v1"),
+            ("?rev=ab#abc", "commit ab")
+        ] {
+            let expected = LockedCommit {
+                url: "https://github.com/a/b".to_string(),
+                reference: reference.to_string(),
+                commit: "abc".to_string()
+            };
+            assert_eq!(parse(rest), Some(expected), "{rest}");
+        }
+        assert_eq!(parse("?rev=abc#abc"), None);
+        assert_eq!(parse_git_source(CRATES_IO), None);
+    }
+
+    #[test]
     fn ignores_other_format_versions() -> anyhow::Result<()> {
         let folder = test_folder("format")?;
         let path = folder.join("ingot.lock");
@@ -277,20 +323,21 @@ mod tests {
             ));
         fs::write(&cargo_lock, format!("version = 4\n{}", packages.concat()))?;
 
-        // registries that are not supported are left out
         let mut lock = LockFile::load(&path, &cargo_lock)?;
-        assert_eq!(lock.packages.len(), 2);
+        assert_eq!(lock.packages.len(), 3);
         let version = Version::new(1, 0, 0);
         let other = PackageSource::Remote { url: url.to_string() };
         assert_eq!(lock.checksum(&PackageSource::Cargo, "a", &version), Some("one"));
         assert_eq!(lock.checksum(&other, "a", &version), Some("two"));
+        let git = registry_source("https://example.com/git.git")?;
+        assert_eq!(lock.checksum(&git, "a", &version), Some("three"));
         let unknown = PackageSource::Remote { url: "sparse+https://other/".to_string() };
         assert!(!lock.has_match(&unknown, "a", &VersionReq::STAR));
 
         // only crates that are not from crates.io have a registry in our own lock file
         let packages = lock.packages.clone();
         lock.update(&path, packages, BTreeSet::new())?;
-        assert_eq!(fs::read_to_string(&path)?.matches("registry = ").count(), 1);
+        assert_eq!(fs::read_to_string(&path)?.matches("registry = ").count(), 2);
         assert_eq!(LockFile::load(&path, &cargo_lock)?, lock);
 
         fs::remove_dir_all(&folder)?;

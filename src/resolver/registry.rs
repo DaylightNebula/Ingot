@@ -2,20 +2,23 @@ use std::{collections::{BTreeMap, HashMap}, env, fs, path::{Path, PathBuf}};
 
 use anyhow::Context;
 use nebfs::VirtualFile;
-use reqwest::{Response, StatusCode, Url, header::{AUTHORIZATION, HeaderValue}};
+use reqwest::{Response, StatusCode, Url, header::AUTHORIZATION};
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::{PackageSource, hash_bytes, hide_credentials, parse_toml, virtual_file};
+use crate::{CredentialConfig, GitIndex, Location, PackageSource, Patch, Provider, ProviderConfig, SourceConfig, Token, TokenRequest, find_location, hash_bytes, hide_credentials, parse_toml, provider_variable, repository_id, variable_name, virtual_file};
 
 /// How the index of crates.io is written, both the git one and the one that is actually used.
 const CRATES_IO: [&str; 2] = ["registry+https://github.com/rust-lang/crates.io-index", "sparse+https://index.crates.io/"];
 
 /// Name that cargo reserves for crates.io.
-const CRATES_IO_NAME: &str = "crates-io";
+pub const CRATES_IO_NAME: &str = "crates-io";
 
 /// Start of the urls of indexes that are plain files on a server.
 const SPARSE: &str = "sparse+";
+
+/// Start of the urls of indexes in git repositories, optional in config files.
+const GIT: &str = "registry+";
 
 /// Placeholders in the download url of a registry.
 const MARKERS: [&str; 5] = ["{crate}", "{version}", "{prefix}", "{lowerprefix}", "{sha256-checksum}"];
@@ -25,11 +28,19 @@ const MARKERS: [&str; 5] = ["{crate}", "{version}", "{prefix}", "{lowerprefix}",
 /// Fields:
 /// * folder: Folder that has a folder for each registry.
 /// * configs: Settings of every registry, by name.
+/// * addresses: Urls of indexes in git as the user wrote them, by the url that identifies them.
+/// * credentials: Providers of tokens for every registry.
 /// * servers: Registries that were used already, by the url of their index.
+/// * patches: Entries of `[patch]` in the same files, these replace the ones of a manifest.
+/// * sources: Every `[source]` section by name, these can replace registries.
 #[derive(Default)]
 pub struct Registries {
     folder: PathBuf,
+    patches: Vec<Patch>,
+    sources: BTreeMap<String, SourceConfig>,
     configs: BTreeMap<String, RegistryConfig>,
+    addresses: HashMap<String, String>,
+    credentials: CredentialConfig,
     servers: HashMap<String, RegistryServer>
 }
 
@@ -38,17 +49,48 @@ pub struct Registries {
 /// Fields:
 /// * index: Url of the index.
 /// * token: Token of the user, for registries that need one.
+/// * credential_provider: Program that has the token instead.
+/// * provider: The same with the path of the program, set while the files are combined.
 #[derive(Default, Deserialize)]
 struct RegistryConfig {
     index: Option<String>,
-    token: Option<String>
+    token: Option<String>,
+    #[serde(default, rename = "credential-provider")]
+    credential_provider: Option<ProviderConfig>,
+    #[serde(skip)]
+    provider: Option<Provider>
+}
+
+/// Settings for every registry.
+///
+/// Fields:
+/// * providers: Programs that have tokens, the last one is preferred.
+#[derive(Default, Deserialize)]
+struct SharedConfig {
+    #[serde(default, rename = "global-credential-providers")]
+    providers: Vec<String>
 }
 
 /// The parts of cargo's `config.toml` and `credentials.toml` that are used.
+///
+/// Fields:
+/// * registries: Settings of every registry, by name.
+/// * registry: Settings for all of them.
+/// * aliases: Names for credential providers.
+/// * patch: Replacements for packages, see `Patch`.
+/// * source: Replacements for registries, see `SourceConfig`.
 #[derive(Default, Deserialize)]
 struct CargoConfig {
     #[serde(default)]
-    registries: BTreeMap<String, RegistryConfig>
+    registries: BTreeMap<String, RegistryConfig>,
+    #[serde(default)]
+    registry: SharedConfig,
+    #[serde(default, rename = "credential-alias")]
+    aliases: BTreeMap<String, ProviderConfig>,
+    #[serde(default)]
+    patch: toml::Table,
+    #[serde(default)]
+    source: BTreeMap<String, SourceConfig>
 }
 
 /// The `config.json` of a registry.
@@ -66,14 +108,27 @@ struct ServerConfig {
 /// How to send requests to a registry.  Has no `Debug`, so a token is never shown.
 ///
 /// Fields:
-/// * index: Url of the index, ends with a slash.
+/// * index: Where the files of the index are.
+/// * is_latest: Whether the index has everything that was published until now.
 /// * dl: Url that crates are downloaded from.
 /// * token: Token to send, `None` if the registry does not need one.
 #[derive(Clone)]
 pub struct RegistryServer {
-    index: String,
+    index: IndexFiles,
+    is_latest: bool,
     dl: String,
-    token: Option<HeaderValue>
+    token: Option<Token>
+}
+
+/// The files of an index.
+///
+/// Variants:
+/// * Sparse: Url of a folder on a server, ends with a slash.
+/// * Git: Repository that was already fetched.
+#[derive(Clone)]
+enum IndexFiles {
+    Sparse(String),
+    Git(GitIndex)
 }
 
 impl Registries {
@@ -109,15 +164,68 @@ impl Registries {
 
         // values of earlier files are kept
         let mut configs = BTreeMap::<String, RegistryConfig>::new();
+        let mut patches = Vec::<Patch>::new();
+        let mut sources = BTreeMap::<String, SourceConfig>::new();
+        let mut credentials = CredentialConfig::default();
         for (folder, name) in files {
-            for (name, config) in read_config(&folder, name)?.registries {
+            let config = read_config::<CargoConfig>(&folder, name)?;
+
+            // like in cargo, paths start at the folder that has the `.cargo` folder
+            let base = folder.parent().unwrap_or(&folder);
+            for patch in Patch::parse(&config.patch, &folder.join("config.toml"), base)? {
+                if !patches.iter().any(|known| known.is_same_entry(&patch)) { patches.push(patch); }
+            }
+            for (name, source) in config.source { sources.entry(name).or_default().merge(source, base); }
+            for (name, config) in config.registries {
                 let known = configs.entry(name).or_default();
                 known.index = known.index.take().or(config.index);
                 known.token = known.token.take().or(config.token);
+                known.provider = known.provider
+                    .take()
+                    .or_else(|| Some(config.credential_provider?.into_provider(base)));
+            }
+
+            // lists are combined, the last provider is preferred
+            let providers = config.registry.providers
+                .into_iter()
+                .map(|provider| ProviderConfig::Text(provider).into_provider(base));
+            credentials.providers.splice(0..0, providers);
+            for (name, provider) in config.aliases {
+                credentials.aliases.entry(name).or_insert_with(|| provider.into_provider(base));
             }
         }
+        if let Some(names) = provider_variable("CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS") {
+            credentials.providers = names.into_iter().map(|name| vec![name]).collect();
+        }
 
-        Ok(Self { folder: folder.to_path_buf(), configs, servers: HashMap::new() })
+        let mut registries = Self { folder: folder.to_path_buf(), patches, sources, configs, credentials, ..Default::default() };
+        let urls = registries.sources
+            .values()
+            .filter_map(|source| source.registry().map(str::to_string))
+            .collect::<Vec<_>>();
+        for url in urls { registries.remember_address(&url); }
+        Ok(registries)
+    }
+
+    /// Gets the entries of `[patch]` in the config files.
+    pub fn patches(&self) -> &[Patch] { &self.patches }
+
+    /// Finds the registry that a name or url in `[patch]` is for, `None` if it is a git repository.
+    ///
+    /// # Parameters
+    /// * target: `crates-io`, the name of a registry or a url.
+    ///
+    /// # Errors
+    /// * The target is neither a url nor the name of a registry.
+    pub fn find_patched(&mut self, target: &str) -> anyhow::Result<Option<PackageSource>> {
+        if target == CRATES_IO_NAME || self.index(target).is_some() {
+            return self.find(&PackageSource::Registry { name: target.to_string() }).map(Some)
+        }
+        anyhow::ensure!(
+            target.contains(':'),
+            "{target:?} is patched, but it is not a url or the name of a registry"
+        );
+        Ok(registry_source(target).ok())
     }
 
     /// Finds the registry a dependency comes from.  Other sources are returned unchanged.
@@ -127,7 +235,7 @@ impl Registries {
     ///
     /// # Errors
     /// * There is no registry with this name.
-    /// * The url of the index is not valid, or it is a git repository.
+    /// * The url of the index is not valid.
     pub fn find(&mut self, source: &PackageSource) -> anyhow::Result<PackageSource> {
         match source {
             PackageSource::Registry { name } if name == CRATES_IO_NAME => Ok(PackageSource::Cargo),
@@ -140,13 +248,38 @@ impl Registries {
                     ))?;
                 let source = registry_source(&index).with_context(|| format!("Failed to use registry {name:?}"))?;
 
+                self.remember_address(&index);
+
                 // a registry from a variable has to be known to find its token later
                 self.configs.entry(name.clone()).or_default().index = Some(index);
                 Ok(source)
             },
-            PackageSource::Remote { url } => registry_source(url),
+            PackageSource::Remote { url } => {
+                self.remember_address(url);
+                registry_source(url)
+            },
             source => Ok(source.clone())
         }
+    }
+
+    /// Finds where the packages of a source are really loaded from, it can be replaced in the config files.
+    ///
+    /// # Parameters
+    /// * source: Registry as returned by `find`, or a git repository.
+    ///
+    /// # Errors
+    /// * The replacement cannot be used, see `find_location`.
+    pub fn location(&self, source: &PackageSource) -> anyhow::Result<Location> {
+        if self.sources.is_empty() { return Ok(Location::Source(source.clone())) }
+        find_location(&self.sources, |name| self.index(name), source)
+    }
+
+    /// Gets the folder for the files of a package that is not from the registry it belongs to.
+    ///
+    /// # Parameters
+    /// * hash: Hash of the content of the package.
+    pub fn content_folder(&self, hash: &str) -> PathBuf {
+        self.folder.join(format!("content-{}", &hash[..hash.len().min(16)]))
     }
 
     /// Gets the folder that the crates and index entries of a registry are saved to.
@@ -154,7 +287,7 @@ impl Registries {
     /// # Parameters
     /// * url: Url of the index, as returned by `find`.
     pub fn folder(&self, url: &str) -> VirtualFile {
-        let host = Url::parse(url.trim_start_matches(SPARSE))
+        let host = Url::parse(url.trim_start_matches(SPARSE).trim_start_matches(GIT))
             .ok()
             .and_then(|url| url.host_str().map(|host| host.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "_")))
             .unwrap_or_default();
@@ -167,6 +300,7 @@ impl Registries {
     /// # Parameters
     /// * http_client: Client to use for the request.
     /// * source: Registry, as returned by `find`.
+    /// * needs_latest: Whether an index in git has to be fetched again, if this did not happen yet.
     ///
     /// # Errors
     /// * The source is not a registry.
@@ -175,27 +309,86 @@ impl Registries {
     pub async fn server(
         &mut self,
         http_client: &reqwest::Client,
-        source: &PackageSource
+        source: &PackageSource,
+        needs_latest: bool
     ) -> anyhow::Result<RegistryServer> {
         let url = match source {
             PackageSource::Cargo => return Ok(RegistryServer {
-                index: "https://index.crates.io/".to_string(),
+                index: IndexFiles::Sparse("https://index.crates.io/".to_string()),
+                is_latest: true,
                 dl: "https://static.crates.io/crates/{crate}/{crate}-{version}.crate".to_string(),
                 token: None
             }),
             PackageSource::Remote { url } => url,
             source => anyhow::bail!("{source:?} is not a registry")
         };
-        if let Some(server) = self.servers.get(url) { return Ok(server.clone()) }
+        let known = self.servers.get(url).filter(|server| server.is_latest || !needs_latest);
+        if let Some(mut server) = known.cloned() {
+            // some tokens can only be used once or for some time
+            if server.token.as_ref().is_some_and(|token| !token.is_usable()) {
+                server.token = Some(self.token(url, &[]).await?);
+            }
+            self.save_server(url, &server);
+            return Ok(server)
+        }
+        let mut server = match url.strip_prefix(GIT) {
+            Some(address) => {
+                let address = self.addresses.get(url).map_or(address, String::as_str);
+                self.git_server(url, address, needs_latest).await?
+            },
+            None => self.sparse_server(http_client, url).await?
+        };
+        if server.token.is_some() { self.warn_ignored_token(url); }
 
+        // the token may only be allowed for the request that loaded the config
+        if server.token.as_ref().is_some_and(|token| !token.is_usable()) {
+            server.token = Some(self.token(url, &[]).await?);
+        }
+        self.save_server(url, &server);
+        Ok(server)
+    }
+
+    /// Remembers a server.  The caller sends one request with its token, so that counts as used.
+    fn save_server(&mut self, url: &str, server: &RegistryServer) {
+        let mut server = server.clone();
+        if let Some(token) = &mut server.token { token.is_used = true; }
+        self.servers.insert(url.to_string(), server);
+    }
+
+    /// Opens a registry whose index is in git, `address` is the url to fetch it from.
+    async fn git_server(&self, url: &str, address: &str, needs_latest: bool) -> anyhow::Result<RegistryServer> {
+        let index = GitIndex::open(&self.folder.join("git"), address, needs_latest)
+            .await
+            .with_context(|| format!("Failed to load the index of registry {url:?}"))?;
+        let body = index
+            .read("config.json")
+            .await?
+            .with_context(|| format!("The index of registry {url:?} has no config.json"))?;
+        let config: ServerConfig = serde_json::from_slice(&body)
+            .with_context(|| format!("Failed to parse the config.json of registry {url:?}"))?;
+
+        // git signs in on its own, the token is only for downloads
+        let token = if config.auth_required { Some(self.token(url, &[]).await?) } else { None };
+        Ok(RegistryServer { index: IndexFiles::Git(index), is_latest: needs_latest, dl: config.dl, token })
+    }
+
+    /// Asks a registry with a sparse index for its config.
+    async fn sparse_server(&self, http_client: &reqwest::Client, url: &str) -> anyhow::Result<RegistryServer> {
         // only send the token if the registry asks for it
         let index = url.trim_start_matches(SPARSE).to_string();
         let config_url = format!("{index}config.json");
         let mut token = None;
         let mut response = send(http_client, &config_url, None).await?;
         if response.status() == StatusCode::UNAUTHORIZED {
-            token = Some(self.token(url)?);
-            response = send(http_client, &config_url, token.as_ref()).await?;
+            let headers = response
+                .headers()
+                .iter()
+                .filter_map(|(name, value)| Some(format!("{name}: {}", value.to_str().ok()?)))
+                .collect::<Vec<_>>();
+            let mut found = self.token(url, &headers).await?;
+            response = send(http_client, &config_url, Some(&found)).await?;
+            found.is_used = true;
+            token = Some(found);
         }
         let body = read(response, &config_url)
             .await
@@ -203,11 +396,16 @@ impl Registries {
         let config: ServerConfig = serde_json::from_slice(&body)
             .with_context(|| format!("Failed to parse {config_url:?}"))?;
         if !config.auth_required { token = None }
-        else if token.is_none() { token = Some(self.token(url)?) }
+        else if token.is_none() { token = Some(self.token(url, &[]).await?) }
 
-        let server = RegistryServer { index, dl: config.dl, token };
-        self.servers.insert(url.clone(), server.clone());
-        Ok(server)
+        Ok(RegistryServer { index: IndexFiles::Sparse(index), is_latest: true, dl: config.dl, token })
+    }
+
+    /// Remembers how the url of an index in git was written, some servers need the `.git` at its end.
+    fn remember_address(&mut self, url: &str) {
+        let Ok(PackageSource::Remote { url: id }) = registry_source(url) else { return };
+        let address = url.trim_start_matches(GIT);
+        if id.strip_prefix(GIT).is_some_and(|id| id != address) { self.addresses.insert(id, address.to_string()); }
     }
 
     /// Gets the url of an index from the environment or a config file.
@@ -215,33 +413,53 @@ impl Registries {
         variable(name, "INDEX").or_else(|| self.configs.get(name)?.index.clone())
     }
 
-    /// Finds the token for the url of an index.
-    fn token(&self, url: &str) -> anyhow::Result<HeaderValue> {
-        let is_same = |name: &str| {
+    /// Lists the names that the user gave a registry.
+    fn names<'a>(&'a self, url: &'a str) -> impl Iterator<Item = &'a String> {
+        self.configs.keys().filter(move |name| {
             let source = self.index(name).and_then(|index| registry_source(&index).ok());
             matches!(source, Some(PackageSource::Remote { url: other }) if other == url)
-        };
-        let names = self.configs
-            .keys()
-            .filter(|name| is_same(name))
-            .collect::<Vec<_>>();
-        let token = names
-            .iter()
-            .find_map(|name| variable(name, "TOKEN").or_else(|| self.configs[*name].token.clone()));
-        let token = token.with_context(|| match names.first() {
-            Some(name) => format!(
-                "Registry {name:?} needs a token, run `cargo login --registry {name}` or set {}.  \
-                Other credential providers are not supported yet",
-                variable_name(name, "TOKEN")
-            ),
-            None => format!("Registry {url:?} needs a token, add it to `.cargo/config.toml` to give it a name")
-        })?;
+        })
+    }
 
-        // the error does not contain the token
-        let mut token = HeaderValue::from_str(token.trim())
-            .with_context(|| format!("The token of registry {url:?} has invalid characters"))?;
-        token.set_sensitive(true);
-        Ok(token)
+    /// Gets the token of a registry from the environment or a file of cargo.
+    fn stored_token(&self, name: &str) -> Option<String> {
+        variable(name, "TOKEN").or_else(|| self.configs.get(name)?.token.clone())
+    }
+
+    /// Gets the credential provider of a single registry, if it has one.
+    fn provider(&self, name: &str) -> Option<Provider> {
+        provider_variable(&variable_name(name, "CREDENTIAL_PROVIDER"))
+            .or_else(|| self.configs.get(name)?.provider.clone())
+    }
+
+    /// Finds the token for the url of an index, `headers` are from the response that asked for it.
+    async fn token(&self, url: &str, headers: &[String]) -> anyhow::Result<Token> {
+        // providers know the url like it is in the config
+        let index_url = match url.strip_prefix(GIT) {
+            Some(address) => self.addresses.get(url).map_or(address, String::as_str),
+            None => url
+        };
+
+        // prefer a name that has a token or provider, the same registry can have several
+        let names = self.names(url).collect::<Vec<_>>();
+        let name = names
+            .iter()
+            .find(|name| self.provider(name).is_some() || self.stored_token(name).is_some())
+            .or(names.first())
+            .map(|name| name.as_str());
+        let request = TokenRequest { index_url, name, headers, stored: name.and_then(|name| self.stored_token(name)) };
+        let provider = name.and_then(|name| self.provider(name));
+        self.credentials.find_token(provider.as_ref(), &request).await
+    }
+
+    /// Shows a warning if a registry has both a token and a provider, like in cargo only the second is used.
+    fn warn_ignored_token(&self, url: &str) {
+        for name in self.names(url) {
+            let Some(provider) = self.provider(name) else { continue };
+            if provider.first().is_some_and(|provider| provider == "cargo:token") { continue }
+            if self.stored_token(name).is_none() { continue }
+            eprintln!("warning: The token of registry {name:?} is ignored, since it has a credential provider");
+        }
     }
 }
 
@@ -256,7 +474,17 @@ impl RegistryServer {
     /// * The registry cannot be reached or does not have the crate.
     pub async fn download_index(&self, http_client: &reqwest::Client, name: &str) -> anyhow::Result<String> {
         let lower = name.to_lowercase();
-        let url = format!("{}{}/{lower}", self.index, index_prefix(&lower));
+        let path = format!("{}/{lower}", index_prefix(&lower));
+        let url = match &self.index {
+            IndexFiles::Sparse(index) => format!("{index}{path}"),
+            IndexFiles::Git(index) => {
+                let body = index
+                    .read(&path)
+                    .await?
+                    .with_context(|| format!("There is no crate {name:?} in the index"))?;
+                return String::from_utf8(body).with_context(|| format!("{path:?} in the index is not text"))
+            }
+        };
         let response = send(http_client, &url, self.token.as_ref()).await?;
         let body = read(response, &url)
             .await
@@ -296,7 +524,6 @@ impl RegistryServer {
 ///
 /// # Errors
 /// * The url is not valid or contains a password.
-/// * The index is a git repository.
 pub fn registry_source(url: &str) -> anyhow::Result<PackageSource> {
     let is_crates_io = |known: &str| {
         let known = known.trim_start_matches("registry+");
@@ -307,9 +534,15 @@ pub fn registry_source(url: &str) -> anyhow::Result<PackageSource> {
     // the url is saved to the lock file, so it must not have a password
     let shown = hide_credentials(url);
     anyhow::ensure!(shown == url, "The index {shown:?} contains a user or password, use a token instead");
-    let address = url
-        .strip_prefix(SPARSE)
-        .with_context(|| format!("The index {url:?} is a git repository, only \"sparse+https://...\" is supported"))?;
+    let Some(address) = url.strip_prefix(SPARSE) else {
+        // anything else is a git repository
+        let address = url.trim_start_matches(GIT);
+        anyhow::ensure!(
+            address.contains("://"),
+            "The index {url:?} is not a url, it has to be like \"sparse+https://...\", \"https://...\" or \"ssh://git@...\""
+        );
+        return Ok(PackageSource::Remote { url: format!("{GIT}{}", repository_id(address)?) })
+    };
     let mut address = Url::parse(address).with_context(|| format!("The index {url:?} is not a valid url"))?;
     anyhow::ensure!(
         ["http", "https"].contains(&address.scheme()) && address.query().is_none() && address.fragment().is_none(),
@@ -320,13 +553,13 @@ pub fn registry_source(url: &str) -> anyhow::Result<PackageSource> {
 }
 
 /// Reads `name.toml` in a folder of cargo, or the older `name`.  Empty if there is neither.
-fn read_config(folder: &Path, name: &str) -> anyhow::Result<CargoConfig> {
+pub(crate) fn read_config<T: Default + DeserializeOwned>(folder: &Path, name: &str) -> anyhow::Result<T> {
     // cargo prefers the older name if both exist
     let file = [name.to_string(), format!("{name}.toml")]
         .into_iter()
         .map(|name| folder.join(name))
         .find(|file| file.is_file());
-    let Some(file) = file else { return Ok(CargoConfig::default()) };
+    let Some(file) = file else { return Ok(T::default()) };
     let content = fs::read_to_string(&file).with_context(|| format!("Failed to read {file:?}"))?;
 
     // errors show the line with the problem, which can be a token
@@ -334,11 +567,6 @@ fn read_config(folder: &Path, name: &str) -> anyhow::Result<CargoConfig> {
         if content.contains("token") { anyhow::anyhow!("Failed to parse {file:?}") }
         else { error.context(format!("Failed to parse {file:?}")) }
     })
-}
-
-/// Gets the name of the variable for a setting of a registry.
-fn variable_name(name: &str, setting: &str) -> String {
-    format!("CARGO_REGISTRIES_{}_{setting}", name.to_uppercase().replace('-', "_"))
 }
 
 /// Gets a setting of a registry from the environment.
@@ -349,7 +577,10 @@ fn variable(name: &str, setting: &str) -> Option<String> {
 }
 
 /// Gets the folder of a crate in an index, for example `se/rd`.
-fn index_prefix(name: &str) -> String {
+///
+/// # Parameters
+/// * name: Name of the crate, only has ASCII characters.
+pub fn index_prefix(name: &str) -> String {
     match name.len() {
         1 | 2 => name.len().to_string(),
         3 => format!("3/{}", &name[..1]),
@@ -371,9 +602,9 @@ fn download_url(dl: &str, name: &str, version: &Version, checksum: &str) -> Stri
 }
 
 /// Sends a request, with the token of the registry if it needs one.
-async fn send(http_client: &reqwest::Client, url: &str, token: Option<&HeaderValue>) -> anyhow::Result<Response> {
+async fn send(http_client: &reqwest::Client, url: &str, token: Option<&Token>) -> anyhow::Result<Response> {
     let mut request = http_client.get(url);
-    if let Some(token) = token { request = request.header(AUTHORIZATION, token.clone()); }
+    if let Some(token) = token { request = request.header(AUTHORIZATION, token.value.clone()); }
     request
         .send()
         .await
@@ -416,9 +647,14 @@ mod tests {
             assert_eq!(registry_source(url)?, PackageSource::Cargo);
         }
 
+        for url in ["https://Example.com/index.git", "registry+https://example.com/index", "https://example.com/index/"] {
+            assert_eq!(registry_source(url)?, remote("registry+https://example.com/index"));
+        }
+
         // errors never show a password
         for (url, expected) in [
-            ("https://example.com/index", "is a git repository"),
+            ("example.com/index", "is not a url"),
+            ("registry+https://me:hunter2@example.com/", "use a token instead"),
             ("sparse+ftp://example.com", "not a valid http url"),
             ("sparse+https://me:hunter2@example.com/", "use a token instead")
         ] {
@@ -441,8 +677,8 @@ mod tests {
         assert_eq!(["a", "ab", "abc", "abcd"].map(index_prefix), ["1", "2", "3/a", "ab/cd"]);
     }
 
-    #[test]
-    fn the_closest_config_is_preferred() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn the_closest_config_is_preferred() -> anyhow::Result<()> {
         let root = test_folder("registry-config")?;
         let home = root.join("home");
         for (file, content) in [
@@ -465,9 +701,14 @@ mod tests {
         assert!(message(find("four")).contains("\"four\" is not configured"));
 
         // a token belongs to the url, and only cargo's own files are needed to find it
-        assert_eq!(registries.token("sparse+https://close/")?.to_str()?, "secret");
-        assert!(message(registries.token("sparse+https://two/")).contains("cargo login --registry two"));
-        assert!(message(registries.token("sparse+https://other/")).contains("needs a token"));
+        assert_eq!(registries.token("sparse+https://close/", &[]).await?.value.to_str()?, "secret");
+        for (url, expected) in [
+            ("sparse+https://two/", "cargo login --registry two"),
+            ("sparse+https://other/", "to give it a name")
+        ] {
+            let error = message(registries.token(url, &[]).await.map(|_| ()));
+            assert!(error.contains("needs a token") && error.contains(expected), "{error}");
+        }
 
         // a broken file does not show its token
         fs::write(home.join("credentials.toml"), "[registries.one]\ntoken = \"secret")?;

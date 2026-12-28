@@ -292,7 +292,16 @@ pub enum DependencyConfig {
 
 impl DependencyConfig {
     /// Converts this dependency to the format of the crates.io index.
-    fn to_crate_dependency(
+    ///
+    /// # Parameters
+    /// * name: Name of the dependency in the manifest.
+    /// * kind: `normal`, `build` or `dev`.
+    /// * target: Target the dependency is limited to, if there is one.
+    /// * root: Folder that the path of the dependency starts at.
+    ///
+    /// # Errors
+    /// * The dependency uses a custom repository, or both the name and the url of a registry.
+    pub fn to_crate_dependency(
         &self,
         name: &str,
         kind: &str,
@@ -432,36 +441,46 @@ pub fn is_inherited(value: &toml::Value) -> bool {
 /// Without this, serde would silently ignore keys or only say that nothing matched.
 fn check_git_keys(manifest: &toml::Table) -> anyhow::Result<()> {
     for (section, dependencies) in dependency_sections(manifest) {
-        for (name, config) in dependencies {
-            let used = |keys: &[&'static str]| {
-                keys.iter()
-                    .copied()
-                    .filter(|key| config.get(key).is_some())
-                    .collect::<Vec<_>>()
-            };
-            let name = format!("{section}.{name}");
-
-            // a commit is chosen in one way, and only in a repository
-            let references = used(&["commit", "rev", "branch", "tag"]);
-            anyhow::ensure!(references.len() < 2, "{name:?} can only have one of {references:?}");
-            let locations = used(&["git", "url", "path", "repository", "registry"]);
-            let is_git = config.get("git").is_some() || config.get("url").is_some();
-            if !is_git {
-                anyhow::ensure!(references.is_empty(), "{name:?} has {references:?} but no \"git\" url");
-                continue
-            }
-            anyhow::ensure!(locations.len() < 2, "{name:?} can only have one of {locations:?}");
-
-            // names are only accepted where cargo accepts them
-            let commit = config.get("commit").and_then(toml::Value::as_str).unwrap_or("0000");
-            anyhow::ensure!(
-                (4..=64).contains(&commit.len()) && commit.chars().all(|c| c.is_ascii_hexdigit()),
-                "{name:?} has the commit {commit:?}, but that is not a commit hash.  \
-                Use \"branch\" or \"tag\" for names"
-            );
-        }
+        for (name, config) in dependencies { check_git_keys_of(&format!("{section}.{name}"), config)?; }
     }
 
+    Ok(())
+}
+
+/// Rejects a dependency with git keys that contradict each other.
+///
+/// # Parameters
+/// * name: Full name of the dependency, for errors.
+/// * config: Value of the dependency in the manifest.
+///
+/// # Errors
+/// * There are several references or locations, a reference without a repository, or an invalid commit.
+pub(crate) fn check_git_keys_of(name: &str, config: &toml::Value) -> anyhow::Result<()> {
+    let used = |keys: &[&'static str]| {
+        keys.iter()
+            .copied()
+            .filter(|key| config.get(key).is_some())
+            .collect::<Vec<_>>()
+    };
+
+    // a commit is chosen in one way, and only in a repository
+    let references = used(&["commit", "rev", "branch", "tag"]);
+    anyhow::ensure!(references.len() < 2, "{name:?} can only have one of {references:?}");
+    let locations = used(&["git", "url", "path", "repository", "registry"]);
+    let is_git = config.get("git").is_some() || config.get("url").is_some();
+    if !is_git {
+        anyhow::ensure!(references.is_empty(), "{name:?} has {references:?} but no \"git\" url");
+        return Ok(())
+    }
+    anyhow::ensure!(locations.len() < 2, "{name:?} can only have one of {locations:?}");
+
+    // names are only accepted where cargo accepts them
+    let commit = config.get("commit").and_then(toml::Value::as_str).unwrap_or("0000");
+    anyhow::ensure!(
+        (4..=64).contains(&commit.len()) && commit.chars().all(|c| c.is_ascii_hexdigit()),
+        "{name:?} has the commit {commit:?}, but that is not a commit hash.  \
+        Use \"branch\" or \"tag\" for names"
+    );
     Ok(())
 }
 

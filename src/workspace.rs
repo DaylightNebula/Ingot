@@ -422,7 +422,13 @@ impl WorkspaceRoot {
 }
 
 /// Reads the manifest in a folder without interpreting it.
-fn read_manifest(folder: &Path) -> anyhow::Result<toml::Table> {
+///
+/// # Parameters
+/// * folder: Folder of the manifest.
+///
+/// # Errors
+/// * The manifest does not exist or cannot be parsed.
+pub(crate) fn read_manifest(folder: &Path) -> anyhow::Result<toml::Table> {
     let file = folder.join("Cargo.toml");
     let content = fs::read_to_string(&file).with_context(|| format!("There is no readable manifest at {file:?}"))?;
     parse_toml(&content).with_context(|| format!("Failed to parse the manifest {file:?}"))

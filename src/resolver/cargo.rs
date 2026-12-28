@@ -7,7 +7,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use tar::Archive;
 
-use crate::{BuildTarget, Dependency, DependencyKind, Edition, FeatureArgs, LockFile, LockedCommit, LockedPackage, Package, PackageId, PackageSource, Registries, RegistryServer, SourcePackage, SourceResolvers, Target, hash_bytes, move_folder, temporary_path, unique_name};
+use crate::{BuildTarget, Dependency, DependencyKind, Edition, FeatureArgs, GitReference, LockFile, LockedCommit, LockedPackage, Location, Package, PackageId, PackageSource, Patch, Registries, RegistryServer, SourcePackage, SourceResolvers, Target, VendoredPackages, copy_vendored, hash_bytes, index_prefix, move_folder, registry_source, repository_id, temporary_path, unique_name, virtual_file};
 
 /// Name of a package and where it comes from.  Registries can have different crates with the same name.
 ///
@@ -36,10 +36,16 @@ type DependentRange = (VersionReq, Option<CrateVersion>);
 /// * http_client: Client used for every download.
 /// * crates: Folder that crates from crates.io and their index entries are saved to.
 /// * registries: Finds every other registry, and has the folders of their crates.
+/// * vendored: Packages in folders that replace a registry or git repository.
+/// * vendored_git: Folders of the packages that replace those of a git repository.
 /// * index: Index entries loaded so far.
 /// * saved: Crates whose index entries come from an earlier build, they can miss newer versions.
 /// * use_saved: Whether index entries of an earlier build can be used.
+/// * patches: Patches from the root manifest.
+/// * loaded_patches: The package of every patch, including those from the config files of cargo.
+/// * unused_patches: Those that the last selection does not use.
 /// * selected: Selected packages, with at most one version per compatible range or other source.
+/// * slots: The version that is used for each compatible range of a crate.
 /// * unused_ranges: Ranges of dependencies for other targets, they limit crates that are selected.
 /// * requests: Requests whose features and dependencies still need to be selected.
 /// * shared_ranges: Ranges that caused a conflict, versions matching all of them are preferred.
@@ -51,10 +57,16 @@ pub struct CargoResolver {
     http_client: reqwest::Client,
     crates: VirtualFile,
     registries: Registries,
+    vendored: VendoredPackages,
+    vendored_git: HashMap<PackageId, PathBuf>,
     index: HashMap<CrateKey, Vec<CrateMetadata>>,
     saved: HashSet<CrateKey>,
     use_saved: bool,
+    patches: Vec<Patch>,
+    loaded_patches: Vec<LoadedPatch>,
+    unused_patches: Vec<String>,
     selected: BTreeMap<(CrateKey, Compat), SelectedCrate>,
+    slots: BTreeMap<(CrateKey, Compat), Slot>,
     unused_ranges: Vec<UnusedRange>,
     requests: VecDeque<CrateRequest>,
     shared_ranges: HashMap<(CrateKey, Compat), Vec<VersionReq>>,
@@ -151,7 +163,6 @@ impl From<&Version> for Compat {
 /// Fields:
 /// * source: Where the package comes from.
 /// * metadata: Index entry of the selected version, or the same data from a manifest.
-/// * ranges: Every range that was asked for, and by which dependent.
 /// * requested_features: Features that dependents asked for.
 /// * features: Every enabled feature, including those enabled by other features.
 /// * dependencies: Dependencies that are used with these features on this target, with their index in
@@ -160,10 +171,40 @@ impl From<&Version> for Compat {
 struct SelectedCrate {
     source: PackageSource,
     metadata: CrateMetadata,
-    ranges: Vec<DependentRange>,
     requested_features: BTreeSet<String>,
     features: BTreeSet<String>,
     dependencies: Vec<(usize, Dependency)>
+}
+
+/// The version that is used for a compatible range of a crate.
+///
+/// A patched crate keeps its slot, so there is never an original version next to its replacement in the
+/// same range.
+///
+/// Fields:
+/// * package: Selected package, has another source than the slot if it is a patch.
+/// * version: Version of the package.
+/// * ranges: Every range that was asked for, and by which dependent.
+#[derive(Debug)]
+struct Slot {
+    package: (CrateKey, Compat),
+    version: Version,
+    ranges: Vec<DependentRange>
+}
+
+/// A patch whose package is known.
+///
+/// Fields:
+/// * registry: Registry that is patched, if the url can be one.
+/// * repository: Id of the git repository that is patched, if the url can be one.
+/// * source: Where the replacement comes from.
+/// * metadata: Name, version, features and dependencies of the replacement.
+#[derive(Debug, Clone)]
+struct LoadedPatch {
+    registry: Option<PackageSource>,
+    repository: Option<String>,
+    source: PackageSource,
+    metadata: CrateMetadata
 }
 
 /// Features that a dependent needs from a selected crate.
@@ -340,6 +381,7 @@ fn oldest_edition() -> Edition { Edition::E2015 }
 /// * test: Whether its tests are run by default.
 /// * bench: Whether its benchmarks are run by default.
 /// * doctest: Whether the examples in its documentation are run.
+/// * crate_type: Kinds of files to compile, a normal library if there are none.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ManifestLib {
     pub name: Option<String>,
@@ -349,7 +391,9 @@ pub struct ManifestLib {
     pub harness: Option<bool>,
     pub test: Option<bool>,
     pub bench: Option<bool>,
-    pub doctest: Option<bool>
+    pub doctest: Option<bool>,
+    #[serde(default, rename = "crate-type", alias = "crate_type")]
+    pub crate_type: Vec<String>
 }
 
 impl CargoResolver {
@@ -364,10 +408,16 @@ impl CargoResolver {
             http_client,
             crates,
             registries: Registries::default(),
+            vendored: VendoredPackages::default(),
+            vendored_git: HashMap::new(),
             index: HashMap::new(),
             saved: HashSet::new(),
             use_saved: true,
+            patches: Vec::new(),
+            loaded_patches: Vec::new(),
+            unused_patches: Vec::new(),
             selected: BTreeMap::new(),
+            slots: BTreeMap::new(),
             unused_ranges: Vec::new(),
             requests: VecDeque::new(),
             shared_ranges: HashMap::new(),
@@ -382,6 +432,22 @@ impl CargoResolver {
     /// # Parameters
     /// * registries: Registries the user configured.
     pub fn set_registries(&mut self, registries: Registries) { self.registries = registries; }
+
+    /// Changes the patches of the root manifest, those in the config files come from the registries.
+    ///
+    /// # Parameters
+    /// * patches: Every entry of its `[patch]` section.
+    pub fn set_patches(&mut self, patches: Vec<Patch>) { self.patches = patches; }
+
+    /// Shows a warning for every patch that the last selection does not use.
+    pub fn show_unused_patches(&self) {
+        for patch in &self.unused_patches {
+            eprintln!(
+                "warning: Patch {patch} is not used by this build, check if its version and features match \
+                what the dependencies ask for"
+            );
+        }
+    }
 
     /// Saves the selected versions to the lock file, if they changed.
     ///
@@ -443,6 +509,7 @@ impl CargoResolver {
     /// * The crate version was not selected or cannot be downloaded.
     /// * The archive does not match its checksum or cannot be unpacked.
     /// * The manifest of the crate cannot be read or parsed.
+    /// * A vendored file was changed.
     pub async fn resolve(&mut self, package_id: &PackageId) -> anyhow::Result<Package> {
         let name = package_id.name();
         let version = package_id.version();
@@ -453,14 +520,35 @@ impl CargoResolver {
         let SelectedCrate { metadata, features, .. } = selected.clone();
 
         // determine file locations for everyting
-        let mut dep_folder = self.folder(package_id.source());
-        dep_folder.append(PathElement::Path(format!("{name}-{}", metadata.vers)));
+        let mut content_hash = metadata.cksum.clone();
+        let location = match self.vendored_git.get(package_id) {
+            Some(folder) => Location::Directory(folder.clone()),
+            None => self.registries.location(package_id.source())?
+        };
+        let mut dep_folder = match &location {
+            Location::Directory(_) => {
+                let folder = self.find_vendored(package_id, &location)?;
+                let (folder, hash) = copy_vendored(&folder, name, version, |hash| self.registries.content_folder(hash))?;
+                content_hash = hash;
+                virtual_file(&folder)
+            },
+            // the checksum is only known to be one after the archive was checked
+            Location::LocalRegistry(_) => virtual_file(&self.registries.content_folder(&hash_bytes(metadata.cksum.as_bytes()))),
+            Location::Source(source) => self.folder(source)
+        };
+        if !matches!(location, Location::Directory(_)) {
+            dep_folder.append(PathElement::Path(format!("{name}-{}", metadata.vers)));
+        }
 
         // download and unpack crate
         if dep_folder.metadata().await.is_err() {
-            let archive = {
-                let server = self.registries.server(&self.http_client, package_id.source()).await?;
-                download_crate_archive(&self.http_client, &server, &metadata).await?
+            let archive = match &location {
+                Location::LocalRegistry(folder) => read_crate_archive(folder, &metadata)?,
+                Location::Source(source) => {
+                    let server = self.registries.server(&self.http_client, source, false).await?;
+                    download_crate_archive(&self.http_client, &server, &metadata).await?
+                },
+                Location::Directory(_) => anyhow::bail!("Vendored package {name:?} was not copied")
             };
             extract_crate(archive, &metadata, &dep_folder).await?;
         }
@@ -484,11 +572,29 @@ impl CargoResolver {
             source,
             build_script,
             metadata.links,
-            metadata.cksum,
+            content_hash,
             dependencies,
             features.into_iter().collect(),
             cargo_env
         ))
+    }
+
+    /// Checks if a package from a git repository is loaded from a vendor folder instead.
+    ///
+    /// # Parameters
+    /// * package_id: Selected package.
+    pub fn is_vendored(&self, package_id: &PackageId) -> bool { self.vendored_git.contains_key(package_id) }
+
+    /// Finds the folder of a selected package that is vendored.
+    fn find_vendored(&mut self, package_id: &PackageId, location: &Location) -> anyhow::Result<PathBuf> {
+        if let Some(folder) = self.vendored_git.get(package_id) { return Ok(folder.clone()) }
+        let Location::Directory(directory) = location else { anyhow::bail!("{package_id:?} is not vendored") };
+        self.vendored
+            .find(directory, package_id.name())?
+            .into_iter()
+            .find(|package| package.metadata.vers == *package_id.version())
+            .map(|package| package.folder)
+            .with_context(|| format!("{:?} {} is not in {directory:?}", package_id.name(), package_id.version()))
     }
 
     /// Selects the features and dependencies of the root package and of every crate it needs.
@@ -524,6 +630,7 @@ impl CargoResolver {
         // conflicts of an earlier selection may not exist anymore, for example with a newer git commit
         self.shared_ranges.clear();
         self.banned.clear();
+        self.load_patches(sources).await?;
 
         // try again after each conflict, until there is nothing left to change
         let mut first_error = None;
@@ -540,6 +647,7 @@ impl CargoResolver {
                             checksum: metadata.cksum.clone()
                         })
                         .collect();
+                    self.unused_patches = self.find_unused_patches();
                     let dependencies = dependencies.into_iter().map(|(_, dependency)| dependency).collect();
                     return Ok((enabled.features, dependencies))
                 },
@@ -558,13 +666,14 @@ impl CargoResolver {
         }
     }
 
-    /// Lists the source of every dependency that is selected, as it is in the manifest.
+    /// Lists the source of every patch and of every dependency that is selected, as it is in the manifest.
     pub fn used_sources(&self) -> BTreeSet<PackageSource> {
         self.selected
             .values()
             .flat_map(|selected| {
                 selected.dependencies.iter().map(|(index, _)| selected.metadata.deps[*index].source.clone())
             })
+            .chain(self.active_patches().map(|patch| patch.dependency.source.clone()))
             .collect()
     }
 
@@ -654,6 +763,7 @@ impl CargoResolver {
         sources: &mut SourceResolvers
     ) -> anyhow::Result<Vec<(usize, Dependency)>> {
         self.selected.clear();
+        self.slots.clear();
         self.unused_ranges.clear();
         self.requests.clear();
         let mut visited = HashSet::new();
@@ -687,8 +797,15 @@ impl CargoResolver {
             let metadata = selected.metadata.clone();
             let id = (selected.key(), metadata.vers.clone());
 
-            // only registries have other versions to try, so nothing else is to blame for a conflict
-            let culprit = selected.source.is_registry().then_some(&id);
+            // only slots have other versions to try, so nothing else is to blame for a conflict
+            let slot = match self.slots.contains_key(&request.key) {
+                true => Some(&request.key),
+                false => self.slots
+                    .iter()
+                    .find_map(|(key, slot)| (slot.package == request.key).then_some(key))
+            };
+            let culprit = slot.map(|(key, _)| (key.clone(), id.1.clone()));
+            let culprit = culprit.as_ref();
             let enabled = metadata
                 .expand_features(&selected.requested_features)
                 .map_err(|error| VersionConflict {
@@ -772,16 +889,15 @@ impl CargoResolver {
     /// Only looks at crates that are selected anyway, the others are never built.
     fn check_unused_ranges(&self) -> anyhow::Result<()> {
         for UnusedRange { key: crate_key, range, dependent } in &self.unused_ranges {
-            let selected = self.selected
-                .values()
-                .filter(|selected| selected.is_published(crate_key))
-                .collect::<Vec<_>>();
-            if selected.iter().any(|selected| range.matches(&selected.metadata.vers)) { continue }
+            let is_selected = self.slots
+                .iter()
+                .any(|((key, _), slot)| key == crate_key && range.matches(&slot.version));
+            if is_selected { continue }
 
             // the version has to work for every other target too, not only for this one
             let Some(key) = self.find_replaced(crate_key, range) else { continue };
-            let selected = &self.selected[&key];
-            let mut ranges = selected.ranges.clone();
+            let slot = &self.slots[&key];
+            let mut ranges = slot.ranges.clone();
             let unused_ranges = self.unused_ranges
                 .iter()
                 .filter(|unused| self.find_replaced(&unused.key, &unused.range).as_ref() == Some(&key))
@@ -791,7 +907,7 @@ impl CargoResolver {
                 message: format!(
                     "Crate {:?} is needed as {range} on another target, but {} is selected",
                     crate_key.name,
-                    selected.metadata.vers
+                    slot.version
                 ),
                 culprits: dependent.iter().cloned().collect(),
                 shared: Some((key, ranges))
@@ -804,13 +920,12 @@ impl CargoResolver {
     /// Finds the selected crate that has to change if it does not match `range`.  Returns `None` if
     /// cargo can add another version next to the selected ones.
     fn find_replaced(&self, key: &CrateKey, range: &VersionReq) -> Option<(CrateKey, Compat)> {
-        let keys = self.index
-            .get(key)?
-            .iter()
+        let keys = self
+            .entries(key)
             .filter(|entry| range.matches(&entry.vers))
             .map(|entry| (key.clone(), Compat::from(&entry.vers)))
             .collect::<BTreeSet<_>>();
-        if !keys.iter().all(|key| self.selected.contains_key(key)) { return None }
+        if !keys.iter().all(|key| self.slots.contains_key(key)) { return None }
         keys.into_iter().next_back()
     }
 
@@ -853,10 +968,11 @@ impl CargoResolver {
 
             let features = enabled.features_of(dep);
 
-            // only registries have versions to select from
+            // only registries have versions to select from, anything else can still be patched
             let id = if key.source.is_registry() {
-                let version = self.request_crate(dep, &key, &features, dependent).await?;
-                PackageId::new(key.name, version, key.source)
+                self.request_crate(dep, &key, &features, dependent).await?
+            } else if let Some(metadata) = self.find_source_patch(&key, &dep.req) {
+                self.request_version(dep, &key, metadata, &features, dependent)?
             } else {
                 self.request_source(dep, &features, sources).await?
             };
@@ -877,8 +993,8 @@ impl CargoResolver {
     ) -> anyhow::Result<PackageId> {
         // renamed dependencies store their real name in `package`
         let name = dep.package.as_ref().unwrap_or(&dep.name);
-        let SourcePackage { source, metadata } = sources
-            .load(name, &dep.source)
+        let SourcePackage { source, metadata } = self
+            .load_source(name, &dep.source, sources)
             .await
             .with_context(|| format!("Failed to load dependency {:?}", dep.name))?;
 
@@ -906,6 +1022,39 @@ impl CargoResolver {
         Ok(id)
     }
 
+    /// Loads a package that is not from a registry, or its replacement in a vendor folder.
+    async fn load_source(
+        &mut self,
+        name: &str,
+        source: &PackageSource,
+        sources: &mut SourceResolvers
+    ) -> anyhow::Result<SourcePackage> {
+        let PackageSource::Git { url, reference, .. } = source else { return sources.load(name, source).await };
+        let Location::Directory(directory) = self.registries.location(source)?
+            else { return sources.load(name, source).await };
+
+        // the newest one without a checksum is from git, the folder does not say from which repository
+        let package = self.vendored
+            .find(&directory, name)?
+            .into_iter()
+            .filter(|package| package.metadata.cksum.is_empty())
+            .max_by(|a, b| a.metadata.vers.cmp(&b.metadata.vers))
+            .with_context(|| format!("The package {name:?} in {directory:?} is not from a git repository"))?;
+        let (id, commit) = sources.locked_commit(url, reference)?;
+
+        // path dependencies lead to other vendored packages of the same repository
+        let mut metadata = package.metadata;
+        for dep in &mut metadata.deps {
+            if !matches!(dep.source, PackageSource::Local { .. }) { continue }
+            dep.source = PackageSource::Git { url: url.clone(), reference: reference.clone(), folder: None };
+        }
+        let folder = package.folder.file_name().map(PathBuf::from);
+        let source = PackageSource::Git { url: id, reference: GitReference::Commit(commit), folder };
+        let id = PackageId::new(name.to_string(), metadata.vers.clone(), source.clone());
+        self.vendored_git.insert(id, package.folder);
+        Ok(SourcePackage { source, metadata })
+    }
+
     /// Selects a version for a dependency and queues its features, sharing versions if possible.
     async fn request_crate(
         &mut self,
@@ -913,17 +1062,23 @@ impl CargoResolver {
         crate_key: &CrateKey,
         features: &[String],
         dependent: Option<&CrateVersion>
-    ) -> anyhow::Result<Version> {
-        let CrateDependency { req, default_features, .. } = dep;
-        let CrateKey { name, source } = crate_key;
-        self.load_index(crate_key, req).await?;
+    ) -> anyhow::Result<PackageId> {
+        let req = &dep.req;
+        let name = &crate_key.name;
+
+        // a patch that can be used is always the best version, the registry may not even have the crate
+        let has_patch = self
+            .find_best_version(crate_key, req)
+            .is_some_and(|entry| {
+                self.find_patch(crate_key, &entry.vers).is_some() && self.avoids_conflicts(crate_key, entry)
+            });
+        if !has_patch { self.load_index(crate_key, req).await?; }
 
         // share an already selected version, otherwise pick the best one
-        let selected = self.selected
-            .values()
-            .filter(|selected| selected.is_published(crate_key))
-            .map(|selected| &selected.metadata)
-            .find(|metadata| req.matches(&metadata.vers));
+        let selected = self.slots
+            .iter()
+            .filter(|((key, _), slot)| key == crate_key && req.matches(&slot.version))
+            .find_map(|(_, slot)| Some(&self.selected.get(&slot.package)?.metadata));
         let metadata = selected
             .or_else(|| self.find_best_version(crate_key, req))
             .ok_or_else(|| VersionConflict {
@@ -932,41 +1087,221 @@ impl CargoResolver {
                 shared: None
             })?
             .clone();
+        self.request_version(dep, crate_key, metadata, features, dependent)
+    }
+
+    /// Selects a known version for a dependency, or the patch that replaces it, and queues its features.
+    fn request_version(
+        &mut self,
+        dep: &CrateDependency,
+        crate_key: &CrateKey,
+        metadata: CrateMetadata,
+        features: &[String],
+        dependent: Option<&CrateVersion>
+    ) -> anyhow::Result<PackageId> {
         let version = metadata.vers.clone();
-
-        // a published version never changes, so a new checksum means something is wrong
-        let locked = self.lock.checksum(source, name, &version);
-        anyhow::ensure!(
-            locked.is_none_or(|checksum| checksum == metadata.cksum),
-            "Checksum of {name:?} {version} does not match the lock file"
+        let patch = self
+            .find_patch(crate_key, &version)
+            .map(|patch| patch.source.clone());
+        let id = PackageId::new(
+            crate_key.name.clone(),
+            version.clone(),
+            patch.clone().unwrap_or_else(|| crate_key.source.clone())
         );
-        let key = (crate_key.clone(), Compat::from(&version));
+        let package = selection_key(&id);
+        self.use_slot(crate_key, &package, &version, (dep.req.clone(), dependent.cloned()))?;
 
-        // remember every range, they are all needed to solve a conflict
-        let selected = self.selected
-            .entry(key.clone())
-            .or_insert_with(|| SelectedCrate::new(source.clone(), metadata));
-        let range = (req.clone(), dependent.cloned());
-        if !selected.ranges.contains(&range) { selected.ranges.push(range); }
-        if selected.metadata.vers != version {
-            anyhow::bail!(VersionConflict {
-                message: format!(
-                    "Crate {name:?} is needed as {req}, but {} is already selected",
-                    selected.metadata.vers
-                ),
-                culprits: dependent.cloned().into_iter().collect(),
-                shared: Some((key, selected.ranges.clone()))
-            });
+        // a patch from another registry also needs its place there
+        if patch.is_some_and(|source| source.is_registry()) {
+            let exact = VersionReq::parse(&format!("={version}"))?;
+            self.use_slot(&package.0, &package, &version, (exact, dependent.cloned()))?;
         }
 
-        // queue the features, they may enable more dependencies
-        self.requests.push_back(CrateRequest {
-            key,
-            features: features.to_vec(),
-            default_features: *default_features
-        });
+        // a published version never changes, so a new checksum means something is wrong
+        let locked = self.lock.checksum(id.source(), id.name(), &version);
+        anyhow::ensure!(
+            locked.is_none_or(|checksum| checksum.is_empty() || checksum == metadata.cksum),
+            "Checksum of {:?} {version} does not match the lock file",
+            id.name()
+        );
 
-        Ok(version)
+        // queue the features, they may enable more dependencies
+        self.selected
+            .entry(package.clone())
+            .or_insert_with(|| SelectedCrate::new(id.source().clone(), metadata));
+        self.requests.push_back(CrateRequest {
+            key: package,
+            features: features.to_vec(),
+            default_features: dep.default_features
+        });
+        Ok(id)
+    }
+
+    /// Uses a version for its compatible range of a crate, fails if there is another one already.
+    fn use_slot(
+        &mut self,
+        crate_key: &CrateKey,
+        package: &(CrateKey, Compat),
+        version: &Version,
+        range: DependentRange
+    ) -> anyhow::Result<()> {
+        // remember every range, they are all needed to solve a conflict
+        let key = (crate_key.clone(), Compat::from(version));
+        let slot = self.slots
+            .entry(key.clone())
+            .or_insert_with(|| Slot { package: package.clone(), version: version.clone(), ranges: Vec::new() });
+        if !slot.ranges.contains(&range) { slot.ranges.push(range.clone()); }
+
+        if slot.version != *version {
+            anyhow::bail!(VersionConflict {
+                message: format!(
+                    "Crate {:?} is needed as {}, but {} is already selected",
+                    crate_key.name,
+                    range.0,
+                    slot.version
+                ),
+                culprits: range.1.into_iter().collect(),
+                shared: Some((key, slot.ranges.clone()))
+            });
+        }
+        Ok(())
+    }
+
+    /// Lists every patch that applies.  Like in cargo, config files replace the same entry of the manifest.
+    fn active_patches(&self) -> impl Iterator<Item = &Patch> {
+        let configured = self.registries.patches();
+        let patches = self.patches
+            .iter()
+            .filter(|patch| !configured.iter().any(|other| other.is_same_entry(patch)));
+        configured.iter().chain(patches)
+    }
+
+    /// Loads the package of every patch, so its version is known.
+    async fn load_patches(&mut self, sources: &mut SourceResolvers) -> anyhow::Result<()> {
+        self.loaded_patches.clear();
+        let patches = self
+            .active_patches()
+            .cloned()
+            .collect::<Vec<_>>();
+        for patch in patches {
+            let loaded = self
+                .load_patch(&patch, sources)
+                .await
+                .with_context(|| format!("Failed to use patch {:?} in {:?}", patch.dependency.name, patch.file))?;
+            self.loaded_patches.push(loaded);
+        }
+        Ok(())
+    }
+
+    /// Loads the package of a patch.
+    async fn load_patch(&mut self, patch: &Patch, sources: &mut SourceResolvers) -> anyhow::Result<LoadedPatch> {
+        let registry = self.registries.find_patched(&patch.target)?;
+        let repository = repository_id(&patch.target).ok();
+        let dep = &patch.dependency;
+        let source = self.registries.find(&dep.source)?;
+        let name = dep.package.as_ref().unwrap_or(&dep.name);
+
+        // a package cannot replace itself
+        let source_repository = match &source {
+            PackageSource::Git { url, .. } => Some(repository_id(url)?),
+            _ => None
+        };
+        let is_same = registry.as_ref() == Some(&source) || source_repository.is_some() && source_repository == repository;
+        anyhow::ensure!(!is_same, "It points to the source that it patches, but has to point to another one");
+
+        // only registries have several versions, prefer the locked one if a new one was published
+        if source.is_registry() {
+            let key = CrateKey { name: name.clone(), source: source.clone() };
+            self.load_index(&key, &dep.req).await?;
+            let mut matching = self.index[&key]
+                .iter()
+                .filter(|entry| dep.req.matches(&entry.vers))
+                .collect::<Vec<_>>();
+            let is_locked = |entry: &&CrateMetadata| self.lock.checksum(&source, name, &entry.vers).is_some();
+            if matching.iter().any(is_locked) { matching.retain(is_locked); }
+            else { matching.retain(|entry| !entry.yanked); }
+
+            let versions = matching
+                .iter()
+                .map(|entry| entry.vers.to_string())
+                .collect::<Vec<_>>();
+            let [metadata] = matching.as_slice() else {
+                anyhow::bail!(
+                    "A patch needs exactly one version of {name:?} but {} matches {versions:?}, use one like \"=1.2.3\"",
+                    dep.req
+                )
+            };
+            return Ok(LoadedPatch { registry, repository, metadata: (*metadata).clone(), source })
+        }
+
+        let SourcePackage { source, metadata } = self.load_source(name, &source, sources).await?;
+        anyhow::ensure!(
+            dep.req == VersionReq::STAR || dep.req.matches(&metadata.vers),
+            "The patch needs version {}, but {source:?} has version {}",
+            dep.req,
+            metadata.vers
+        );
+        Ok(LoadedPatch { registry, repository, source, metadata })
+    }
+
+    /// Lists the patches of a crate.
+    fn patches_of<'a>(&'a self, key: &'a CrateKey) -> impl Iterator<Item = &'a LoadedPatch> {
+        self.loaded_patches.iter().filter(|patch| patch.replaces(key))
+    }
+
+    /// Finds the patch that replaces a version of a crate.
+    fn find_patch(&self, key: &CrateKey, version: &Version) -> Option<&LoadedPatch> {
+        self.loaded_patches
+            .iter()
+            .find(|patch| patch.metadata.vers == *version && patch.replaces(key))
+    }
+
+    /// Finds the newest patch for a package that is not from a registry.
+    fn find_source_patch(&self, key: &CrateKey, req: &VersionReq) -> Option<CrateMetadata> {
+        // no range also allows prereleases, which `*` does not match
+        self.patches_of(key)
+            .map(|patch| &patch.metadata)
+            .filter(|entry| *req == VersionReq::STAR || req.matches(&entry.vers))
+            .filter(|entry| self.is_usable(key, entry))
+            .max_by_key(|entry| &entry.vers)
+            .cloned()
+    }
+
+    /// Lists every patch that no selected package needs.  Those for other targets are not reported.
+    fn find_unused_patches(&self) -> Vec<String> {
+        self.loaded_patches
+            .iter()
+            .filter(|patch| {
+                let LoadedPatch { source, metadata, .. } = patch;
+                let id = PackageId::new(metadata.name.clone(), metadata.vers.clone(), source.clone());
+                let package = selection_key(&id);
+                let is_selected = self.slots
+                    .iter()
+                    .any(|((key, _), slot)| slot.package == package && patch.replaces(key));
+                let is_for_other_target = self.unused_ranges
+                    .iter()
+                    .any(|unused| patch.replaces(&unused.key) && unused.range.matches(&metadata.vers));
+                !is_selected && !is_for_other_target
+            })
+            .map(|LoadedPatch { source, metadata, .. }| {
+                let place = match source {
+                    PackageSource::Local { path } => format!("{path:?}"),
+                    PackageSource::Git { url, .. } | PackageSource::Remote { url } => format!("{url:?}"),
+                    _ => "crates.io".to_string()
+                };
+                format!("{:?} {} from {place}", metadata.name, metadata.vers)
+            })
+            .collect()
+    }
+
+    /// Lists every version of a crate.  A patch replaces the published version it is for.
+    fn entries<'a>(&'a self, key: &'a CrateKey) -> impl Iterator<Item = &'a CrateMetadata> {
+        let published = self.index
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter(|entry| self.find_patch(key, &entry.vers).is_none());
+        self.patches_of(key).map(|patch| &patch.metadata).chain(published)
     }
 
     /// Loads the index entries of a crate, from an earlier build if a locked version matches `req`.
@@ -984,14 +1319,27 @@ impl CargoResolver {
             "Invalid crate name {name:?}"
         );
 
+        // a replaced registry keeps its identity, only its files are from somewhere else.  Files on this
+        // machine are not saved, since they are always up to date
+        let source = match self.registries.location(source)? {
+            Location::Source(location) => location,
+            location => {
+                let entries = self
+                    .read_local_index(key, &location)
+                    .with_context(|| format!("Failed to find crate {name:?} in the replacement of its registry"))?;
+                self.index.insert(key.clone(), entries);
+                return Ok(())
+            }
+        };
+
         // use the saved file, unless it is damaged or older than the locked version
-        let mut file = self.folder(source);
+        let mut file = self.folder(&source);
         file.extend(["index", name.as_str()].map(|part| PathElement::Path(part.into())).into_iter());
         if can_use_saved
             && let Ok(body) = file.read_string(None).await
-            && let Ok(entries) = parse_crate_index(key, &body)
+            && let Ok(entries) = parse_crate_index(key, &source, &body)
             && entries.iter().any(|entry| {
-                req.matches(&entry.vers) && self.lock.checksum(source, name, &entry.vers).is_some()
+                req.matches(&entry.vers) && self.lock.checksum(&key.source, name, &entry.vers).is_some()
             })
         {
             self.index.insert(key.clone(), entries);
@@ -1000,9 +1348,9 @@ impl CargoResolver {
         }
 
         // otherwise download it and save it for the next build
-        let server = self.registries.server(&self.http_client, source).await?;
+        let server = self.registries.server(&self.http_client, &source, true).await?;
         let body = server.download_index(&self.http_client, name).await?;
-        let entries = parse_crate_index(key, &body)?;
+        let entries = parse_crate_index(key, &source, &body)?;
         if let Some(entry) = entries.iter().find(|entry| entry.name != *name) {
             anyhow::bail!("There is no crate {name:?}, did you mean {:?}?", entry.name);
         }
@@ -1010,6 +1358,24 @@ impl CargoResolver {
         self.index.insert(key.clone(), entries);
         self.saved.remove(key);
         Ok(())
+    }
+
+    /// Reads the index entries of a crate from a folder that replaces its registry.
+    fn read_local_index(&mut self, key: &CrateKey, location: &Location) -> anyhow::Result<Vec<CrateMetadata>> {
+        match location {
+            Location::Directory(folder) => Ok(self.vendored
+                .find(folder, &key.name)?
+                .into_iter()
+                .map(|package| package.metadata)
+                .collect()),
+            Location::LocalRegistry(folder) => {
+                let name = key.name.to_lowercase();
+                let file = folder.join("index").join(index_prefix(&name)).join(&name);
+                let body = std::fs::read_to_string(&file).with_context(|| format!("Failed to read {file:?}"))?;
+                parse_crate_index(key, &key.source, &body)
+            },
+            Location::Source(source) => anyhow::bail!("{source:?} is not a folder")
+        }
     }
 
     /// Gets the folder that the crates and index entries of a registry are saved to.
@@ -1030,19 +1396,22 @@ impl CargoResolver {
         had_saved
     }
 
-    /// Finds the newest version matching `req`, preferring ones that avoid conflicts.
-    fn find_best_version(&self, key: &CrateKey, req: &VersionReq) -> Option<&CrateMetadata> {
-        self.index
-            .get(key)?
-            .iter()
+    /// Finds the newest version matching `req`, preferring ones that avoid conflicts and then patches.
+    fn find_best_version<'a>(&'a self, key: &'a CrateKey, req: &VersionReq) -> Option<&'a CrateMetadata> {
+        self.entries(key)
             .filter(|entry| req.matches(&entry.vers) && self.is_usable(key, entry))
             .max_by_key(|entry| {
-                let avoids_conflicts = self.shared_ranges
-                    .get(&(key.clone(), Compat::from(&entry.vers)))
-                    .is_none_or(|ranges| ranges.iter().all(|range| range.matches(&entry.vers)));
+                let is_patch = self.find_patch(key, &entry.vers).is_some();
                 let is_locked = self.lock.checksum(&key.source, &key.name, &entry.vers).is_some();
-                (avoids_conflicts, is_locked, &entry.vers)
+                (self.avoids_conflicts(key, entry), is_patch, is_locked, &entry.vers)
             })
+    }
+
+    /// Checks if a version matches every range that caused a conflict before.
+    fn avoids_conflicts(&self, key: &CrateKey, entry: &CrateMetadata) -> bool {
+        self.shared_ranges
+            .get(&(key.clone(), Compat::from(&entry.vers)))
+            .is_none_or(|ranges| ranges.iter().all(|range| range.matches(&entry.vers)))
     }
 
     /// Checks if a version can be selected.  Yanked ones can only be if they are locked.
@@ -1058,9 +1427,9 @@ impl CargoResolver {
             .iter()
             .find(|others| {
                 others.iter().all(|(key, version)| {
-                    self.selected
+                    self.slots
                         .get(&(key.clone(), Compat::from(version)))
-                        .is_some_and(|selected| selected.metadata.vers == *version)
+                        .is_some_and(|slot| slot.version == *version)
                 })
             })
     }
@@ -1068,14 +1437,11 @@ impl CargoResolver {
     /// Finds every version of a crate that matches all `ranges`, even if it cannot be selected.
     fn find_matching<'a>(
         &'a self,
-        key: &CrateKey,
+        key: &'a CrateKey,
         compat: Option<&'a Compat>,
         ranges: &'a [DependentRange]
     ) -> impl Iterator<Item = &'a CrateMetadata> {
-        self.index
-            .get(key)
-            .into_iter()
-            .flatten()
+        self.entries(key)
             .filter(move |entry| {
                 compat.is_none_or(|compat| Compat::from(&entry.vers) == *compat)
                     && ranges.iter().all(|(range, _)| range.matches(&entry.vers))
@@ -1122,8 +1488,8 @@ impl CargoResolver {
                 if known.len() > old_count { return true }
 
                 // the selected version is still wrong for whatever asked for another one
-                let selected = self.selected.get(&key);
-                culprits.extend(selected.map(|selected| (key.0, selected.metadata.vers.clone())));
+                let slot = self.slots.get(&key);
+                culprits.extend(slot.map(|slot| (key.0, slot.version.clone())));
             } else {
                 // only blame the earliest ranges that conflict, the others would be changed for nothing
                 for index in (0..ranges.len()).rev() {
@@ -1136,12 +1502,16 @@ impl CargoResolver {
 
         // ban the culprits from being used together, the ranges may not matter without one of them
         self.shared_ranges.clear();
+        let mut has_changed = false;
         for culprit in &culprits {
             let mut others = culprits.clone();
             others.remove(culprit);
-            self.banned.entry(culprit.clone()).or_default().push(others);
+            let known = self.banned.entry(culprit.clone()).or_default();
+            if known.contains(&others) { continue }
+            known.push(others);
+            has_changed = true;
         }
-        !culprits.is_empty()
+        has_changed
     }
 }
 
@@ -1244,7 +1614,6 @@ impl SelectedCrate {
         Self {
             source,
             metadata,
-            ranges: Vec::new(),
             requested_features: BTreeSet::new(),
             features: BTreeSet::new(),
             dependencies: Vec::new()
@@ -1263,10 +1632,17 @@ impl SelectedCrate {
     fn key(&self) -> CrateKey {
         CrateKey { name: self.metadata.name.clone(), source: self.source.clone() }
     }
+}
 
-    /// Checks if this is a version of a crate from a registry.
-    fn is_published(&self, key: &CrateKey) -> bool {
-        self.source.is_registry() && self.source == key.source && self.metadata.name == key.name
+impl LoadedPatch {
+    /// Checks if this is a patch for a package.
+    fn replaces(&self, key: &CrateKey) -> bool {
+        if self.metadata.name != key.name { return false }
+        match &key.source {
+            PackageSource::Git { url, .. } =>
+                self.repository.is_some() && repository_id(url).ok() == self.repository,
+            source => self.registry.as_ref() == Some(source)
+        }
     }
 }
 
@@ -1295,7 +1671,10 @@ impl EnabledFeatures {
 }
 
 /// Parses the index entries of a crate, each line describes one version.
-fn parse_crate_index(key: &CrateKey, body: &str) -> anyhow::Result<Vec<CrateMetadata>> {
+///
+/// `location` is the registry that the entries are from, which is not the one of the crate if that is
+/// replaced.
+fn parse_crate_index(key: &CrateKey, location: &PackageSource, body: &str) -> anyhow::Result<Vec<CrateMetadata>> {
     body.lines()
         .map(|line| {
             let mut metadata: CrateMetadata = serde_json::from_str(line)
@@ -1305,6 +1684,7 @@ fn parse_crate_index(key: &CrateKey, body: &str) -> anyhow::Result<Vec<CrateMeta
             // dependencies are from the same registry, unless they have another one
             for dep in &mut metadata.deps {
                 dep.source = match dep.registry.take() {
+                    Some(url) if registry_source(&url).is_ok_and(|source| source == *location) => key.source.clone(),
                     Some(url) => PackageSource::Remote { url },
                     None => key.source.clone()
                 };
@@ -1327,6 +1707,15 @@ async fn download_crate_archive(
     // check the archive before anything uses it
     verify_checksum(&bytes, cksum)
         .with_context(|| format!("Failed to verify crate {name} v{vers}"))?;
+    Ok(bytes)
+}
+
+/// Reads the `.crate` archive of a crate from a local registry and checks it.
+fn read_crate_archive(folder: &Path, metadata: &CrateMetadata) -> anyhow::Result<Vec<u8>> {
+    let CrateMetadata { name, vers, cksum, .. } = metadata;
+    let file = folder.join(format!("{name}-{vers}.crate"));
+    let bytes = std::fs::read(&file).with_context(|| format!("Failed to read {file:?}"))?;
+    verify_checksum(&bytes, cksum).with_context(|| format!("Failed to verify {file:?}"))?;
     Ok(bytes)
 }
 
@@ -1682,7 +2071,8 @@ mod tests {
         resolver.index.insert(key("a"), entries);
 
         let select = |range: &str| -> anyhow::Result<Option<Version>> {
-            let best = resolver.find_best_version(&key("a"), &VersionReq::parse(range)?);
+            let key = key("a");
+            let best = resolver.find_best_version(&key, &VersionReq::parse(range)?);
             Ok(best.map(|entry| entry.vers.clone()))
         };
         assert_eq!(select("1")?, Some(Version::new(1, 1, 0)));
@@ -1736,7 +2126,7 @@ mod tests {
             (other("inner"), line("inner", "1.0.0", dep(""))),
             (other("outer"), line("outer", "1.0.0", crates_io))
         ] {
-            let entries = parse_crate_index(&key, &body)?;
+            let entries = parse_crate_index(&key, &key.source, &body)?;
             resolver.index.insert(key, entries);
         }
 

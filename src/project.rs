@@ -1,11 +1,11 @@
-use std::{collections::{BTreeSet, HashMap, HashSet}};
+use std::{collections::{BTreeSet, HashMap, HashSet}, fs, time::{Duration, SystemTime}};
 
 use anyhow::Context;
 use getset::Getters;
 
 use crate::{
-    DependencyKind, FeatureArgs, Goal, LoadedManifest, Package, PackageArgs, PackageId, PackageResolver, RootPackage, Target,
-    TargetKind, TargetRequest, Workspace
+    ActiveWork, FeatureArgs, Goal, LoadedManifest, Package, PackageArgs, PackageId, PackageResolver, Progress, RootPackage, Target,
+    TargetKind, TargetRequest, Workspace, show_message
 };
 
 /// The packages that are built, and everything they need.
@@ -140,9 +140,12 @@ impl Project {
 
     pub async fn resolve_project(&mut self, resolver: &mut PackageResolver) -> anyhow::Result<()> {
         let total = resolver.count_packages(&self.unresolved);
+        if total > 0 { eprintln!("Resolved {total} {}", if total == 1 { "dependency" } else { "dependencies" }); }
+        let progress = Progress::start("Loading", total);
         while !self.is_fully_resolved() {
-            self.resolve_step(resolver, total).await?;
+            self.resolve_step(resolver, &progress).await?;
         }
+        drop(progress);
 
         // dependencies that are not renamed use the crate name of their package
         let crate_names = self.packages
@@ -160,7 +163,7 @@ impl Project {
         Ok(())
     }
 
-    pub async fn resolve_step(&mut self, resolver: &mut PackageResolver, total: usize) -> anyhow::Result<()> {
+    pub async fn resolve_step(&mut self, resolver: &mut PackageResolver, progress: &Progress) -> anyhow::Result<()> {
         let to_resolve = self.unresolved.clone();
         self.unresolved.clear();
 
@@ -168,9 +171,14 @@ impl Project {
             if self.packages().contains_key(&resolve) { continue }
 
             // load the package, everything in `packages` is already done
-            let current = self.packages.len() + 1;
-            eprintln!("Fetching [{current}/{total}] {}", resolve.name());
+            let start = SystemTime::now();
+            let work = ActiveWork::start(resolve.name().clone());
             let package = resolver.resolve(&resolve).await?;
+            if is_downloaded(&package, start) {
+                show_message(&format!("Downloaded {} v{}", resolve.name(), resolve.version()));
+            }
+            drop(work);
+            progress.advance();
 
             // queue the dependencies of this package for the next step
             let dependencies = package.dependencies()
@@ -183,43 +191,12 @@ impl Project {
 
         Ok(())
     }
+}
 
-    /// Lists every package the roots need, each one after its own dependencies.
-    ///
-    /// Leaves out the roots, unless something needs their library.
-    ///
-    /// # Errors
-    /// * A dependency is not resolved yet, see `resolve_project`.
-    pub fn build_order(&self) -> anyhow::Result<Vec<&Package>> {
-        let mut visited = HashSet::new();
-        let mut order = Vec::new();
-        for root in &self.roots {
-            for dependency in root.dependencies() {
-                self.add_package(dependency.package(), &mut visited, &mut order)?;
-            }
-            if needs_library(root, &self.goals) { self.add_package(root.id(), &mut visited, &mut order)?; }
-        }
-        Ok(order)
-    }
-
-    /// Adds a package to the build order, after everything it needs.  Its tests are never needed.
-    fn add_package<'a>(
-        &'a self,
-        id: &'a PackageId,
-        visited: &mut HashSet<&'a PackageId>,
-        order: &mut Vec<&'a Package>
-    ) -> anyhow::Result<()> {
-        if !visited.insert(id) { return Ok(()) }
-        let package = self.packages
-            .get(id)
-            .with_context(|| format!("Dependency {:?} is not resolved", id.name()))?;
-        for dependency in package.dependencies() {
-            if dependency.kind() == DependencyKind::Dev { continue }
-            self.add_package(dependency.package(), visited, order)?;
-        }
-        order.push(package);
-        Ok(())
-    }
+/// Checks if a package of a registry was unpacked after a time.  The clock of a drive can be a bit behind.
+fn is_downloaded(package: &Package, start: SystemTime) -> bool {
+    let created = fs::metadata(package.root_dir()).and_then(|folder| folder.created());
+    package.id().source().is_registry() && created.is_ok_and(|created| created + Duration::from_millis(10) >= start)
 }
 
 /// Checks if the goals of a package link its library.  The tests of a library are compiled into it.

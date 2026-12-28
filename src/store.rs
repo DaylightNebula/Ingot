@@ -103,7 +103,7 @@ impl Store {
     /// # Parameters
     /// * package: Name of the package.
     /// * key: Full key of the unit, see `BuildUnit::key`.
-    /// * file_name: Name of the compiled file.
+    /// * file_names: Names of the compiled files, the first one is returned.
     /// * root: Folder of the package.
     /// * out_dir: Output folder of its build script.
     ///
@@ -113,17 +113,16 @@ impl Store {
         &self,
         package: &str,
         key: &str,
-        file_name: &str,
+        file_names: &[String],
         root: &Path,
         out_dir: Option<&Path>
     ) -> anyhow::Result<Option<(PathBuf, ArtifactRecord)>> {
         for folder in list_folders(&self.unit_folder(package, key)) {
-            let file = folder.join(file_name);
             let record_file = folder.join("record.json");
             let Some(record) = read_record::<ArtifactRecord>(&record_file) else { continue };
-            if record.key != key || !file.exists() || !record.observed.is_current(root, out_dir)? { continue }
+            if record.key != key || !has_files(&folder, file_names) || !record.observed.is_current(root, out_dir)? { continue }
             save_last_use(&record_file);
-            return Ok(Some((file, record)))
+            return Ok(Some((folder.join(&file_names[0]), record)))
         }
         Ok(None)
     }
@@ -133,9 +132,9 @@ impl Store {
     /// If another build saved the same unit first, that one is returned.
     ///
     /// # Parameters
-    /// * temp: Folder with the compiled file and its record, deleted afterwards.
+    /// * temp: Folder with the compiled files and their record, deleted afterwards.
     /// * package: Name of the package.
-    /// * file_name: Name of the compiled file.
+    /// * file_names: Names of the compiled files, the first one is returned.
     /// * record: Record of the file.
     ///
     /// # Errors
@@ -144,7 +143,7 @@ impl Store {
         &self,
         temp: &Path,
         package: &str,
-        file_name: &str,
+        file_names: &[String],
         record: ArtifactRecord
     ) -> anyhow::Result<(PathBuf, ArtifactRecord)> {
         // the store can be on another drive, so the files have to be there before the last step
@@ -160,7 +159,7 @@ impl Store {
         let folder = self.unit_folder(package, &record.key).join(variant);
         let read_existing = || {
             read_record::<ArtifactRecord>(&folder.join("record.json"))
-                .filter(|existing| existing.key == record.key && folder.join(file_name).exists())
+                .filter(|existing| existing.key == record.key && has_files(&folder, file_names))
         };
         if folder.exists() && read_existing().is_none() {
             fs::remove_dir_all(&folder).with_context(|| format!("Failed to clear {folder:?}"))?;
@@ -168,7 +167,7 @@ impl Store {
 
         let is_moved = move_folder(&finished, &folder)?;
         let saved = if is_moved { None } else { read_existing() };
-        Ok((folder.join(file_name), saved.unwrap_or(record)))
+        Ok((folder.join(&file_names[0]), saved.unwrap_or(record)))
     }
 
     /// Finds the output of a build script, or the folder to run it for.
@@ -237,6 +236,9 @@ impl Store {
     }
 }
 
+/// Checks if a folder has some files.
+fn has_files(folder: &Path, names: &[String]) -> bool { names.iter().all(|name| folder.join(name).exists()) }
+
 /// Gets the part of a key that is used in names.
 fn short_key(key: &str) -> &str { key.get(..KEY_LENGTH).unwrap_or(key) }
 
@@ -287,7 +289,14 @@ fn list_folders(folder: &Path) -> Vec<PathBuf> {
 }
 
 /// Copies everything in a folder to another one.
-fn copy_folder(from: &Path, to: &Path) -> anyhow::Result<()> {
+///
+/// # Parameters
+/// * from: Folder to copy.
+/// * to: Where to copy it, created if it does not exist.
+///
+/// # Errors
+/// * A file cannot be read or written.
+pub fn copy_folder(from: &Path, to: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(to).with_context(|| format!("Failed to create {to:?}"))?;
     for entry in fs::read_dir(from).with_context(|| format!("Failed to list {from:?}"))? {
         let entry = entry?;
@@ -307,11 +316,11 @@ mod tests {
     fn save(store: &Store, variable: &str, content: &str) -> anyhow::Result<(PathBuf, ArtifactRecord)> {
         let mut observed = ObservedInputs::default();
         observed.env.insert("INGOT_TEST_UNSET".to_string(), Some(variable.to_string()));
-        let record = ArtifactRecord::new("key", "slot", observed, content.as_bytes(), true)?;
+        let record = ArtifactRecord::new("key", "slot", observed, content, true)?;
         let temp = store.create_temp()?;
         fs::write(temp.join("file"), content)?;
         write_record(&temp.join("record.json"), &record)?;
-        store.save_unit(&temp, "a", "file", record)
+        store.save_unit(&temp, "a", &["file".to_string()], record)
     }
 
     #[test]

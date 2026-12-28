@@ -5,8 +5,13 @@ use std::{
 
 use anyhow::Context;
 
+use crate::show_message;
+
 /// How often a rename is tried on Windows, where a virus scanner can keep new files open for a moment.
 const RENAME_ATTEMPTS: u32 = if cfg!(windows) { 20 } else { 1 };
+
+/// Time between two attempts to get a lock that another build has.
+const LOCK_INTERVAL: Duration = Duration::from_millis(50);
 
 /// A lock that keeps other builds out until it is dropped.
 ///
@@ -23,7 +28,8 @@ pub struct FileLock {
 impl FileLock {
     /// Waits until nothing else has the lock, then takes it.
     ///
-    /// Only hold one of these at a time, otherwise two builds could wait for each other.
+    /// Every step of a build can only hold one of these at a time, and must not have a slot of `Jobs` while it
+    /// waits.  Otherwise two builds could wait for each other.
     ///
     /// # Parameters
     /// * path: Lock file, created if it does not exist.
@@ -34,14 +40,12 @@ impl FileLock {
     pub async fn exclusive(path: &Path, name: &str) -> anyhow::Result<Self> {
         if let Some(lock) = Self::try_exclusive(path)? { return Ok(lock) }
 
-        // waiting blocks, so it needs a thread of its own
-        eprintln!("Waiting for another build of {name}");
-        let file = open(path)?;
-        let file = tokio::task::spawn_blocking(move || file.lock().map(|()| file))
-            .await
-            .context("Waiting for a lock failed")?
-            .map_err(|error| lock_error(error, path))?;
-        Ok(Self { file })
+        // the system can only wait with a thread for each lock, and a large build could run out of them
+        show_message(&format!("Waiting for another build of {name}"));
+        loop {
+            tokio::time::sleep(LOCK_INTERVAL).await;
+            if let Some(lock) = Self::try_exclusive(path)? { return Ok(lock) }
+        }
     }
 
     /// Takes the lock if nothing else has it, returns `None` otherwise.

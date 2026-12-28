@@ -3,7 +3,7 @@ use std::{fs, process::{Command, ExitStatus}};
 use anyhow::Context;
 use clap::Args;
 
-use crate::{BuiltPackage, Builder, Goal, Package, Project, is_integration};
+use crate::{BuiltPackage, Builder, Goal, Package, Project, Purpose, is_integration};
 
 /// How tests and benchmarks are run.
 ///
@@ -42,7 +42,7 @@ pub async fn run_tests(
     args: &TestArgs,
     is_bench: bool
 ) -> anyhow::Result<()> {
-    let built = builder.build_goals(project).await?;
+    let built = builder.build_goals(project, Purpose::Test).await?;
     let goals = project
         .goals()
         .zip(&built)
@@ -65,7 +65,7 @@ pub async fn run_tests(
     for ((package, goal), built) in tests.into_iter().chain(libraries) {
         let name = describe(package, goal);
         if args.no_run {
-            println!("Executable {name} ({})", built.file.display());
+            eprintln!("Executable {name} ({})", built.file.display());
             continue
         }
 

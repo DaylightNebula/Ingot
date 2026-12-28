@@ -3,18 +3,27 @@ use std::{collections::{BTreeSet, HashMap}, path::{Path, PathBuf}};
 use anyhow::Context;
 use semver::{Version, VersionReq};
 
-use crate::{Dependency, Layout, LockFile, Package, PackageId, PackageSource};
+use crate::{Dependency, GitReference, Layout, LockFile, Package, PackageId, PackageSource};
 
 mod cargo;
+mod credentials;
+mod directory;
 mod git;
 mod local;
+mod patch;
 mod registry;
+mod replacement;
 
 pub use cargo::{CargoResolver, CrateDependency, CrateMetadata, ManifestLib, ManifestPackage, StringOrBool};
-pub use git::GitResolver;
-pub(crate) use git::hide_credentials;
+pub use credentials::{CredentialConfig, Provider, ProviderConfig, Token, TokenRequest, provider_variable, variable_name};
+pub use directory::{VendoredPackages, copy_vendored};
+pub use git::{GitIndex, GitResolver};
+pub(crate) use git::{hide_credentials, repository_id};
 pub use local::LocalResolver;
-pub use registry::{Registries, RegistryServer, registry_source};
+pub use patch::{Patch, load_patches};
+pub use registry::{CRATES_IO_NAME, Registries, RegistryServer, index_prefix, registry_source};
+pub(crate) use registry::read_config;
+pub use replacement::{Location, SourceConfig, find_location};
 #[cfg(test)]
 pub(crate) use local::tests as test_packages;
 
@@ -64,6 +73,20 @@ impl SourceResolvers {
         }
     }
 
+    /// Gets the commit of the last build for a git repository that is not needed itself, since its packages
+    /// are vendored.  Returns the id of the repository and the commit.
+    ///
+    /// # Parameters
+    /// * url: Url of the repository.
+    /// * reference: Which commit is used.
+    ///
+    /// # Errors
+    /// * The url cannot be used.
+    /// * There is no commit in a lock file.
+    pub fn locked_commit(&mut self, url: &str, reference: &GitReference) -> anyhow::Result<(String, String)> {
+        self.git.locked_commit(url, reference)
+    }
+
     /// Loads the package a dependency points to, so it can be part of the selection.
     ///
     /// Called every time a dependency is visited, so resolvers have to remember what they loaded.
@@ -107,6 +130,15 @@ impl PackageResolver {
         self
     }
 
+    /// Uses the patches of a workspace, those in the config files of cargo belong to the registries.
+    ///
+    /// # Parameters
+    /// * patches: Patches from the root manifest, see `load_patches`.
+    pub fn with_patches(mut self, patches: Vec<Patch>) -> Self {
+        self.cargo.set_patches(patches);
+        self
+    }
+
     /// Selects the versions of everything a workspace needs, then the features of the chosen packages.
     ///
     /// Git dependencies start with the commit of the last build.  Only the remotes of those that the
@@ -141,6 +173,7 @@ impl PackageResolver {
             let used = self.cargo.used_sources();
             if self.sources.git.refresh(&used).await? { continue }
             self.sources.git.show_commits(&used)?;
+            self.cargo.show_unused_patches();
             return Ok(ids)
         }
     }
@@ -272,6 +305,7 @@ impl PackageResolver {
                 let (features, dependencies) = self.cargo.selection(package_id)?;
                 self.sources.local.resolve(package_id, path, features, dependencies)
             },
+            PackageSource::Git { .. } if self.cargo.is_vendored(package_id) => self.cargo.resolve(package_id).await,
             PackageSource::Git { .. } => {
                 let (features, dependencies) = self.cargo.selection(package_id)?;
                 self.sources.git.resolve(package_id, features, dependencies)

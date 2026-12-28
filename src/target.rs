@@ -60,7 +60,8 @@ impl fmt::Display for TargetKind {
 /// Fields:
 /// * kind: What the crate is for.
 /// * name: Name of the crate or program, can have hyphens.
-/// * crate_type: Kind of file it is compiled to, tests are always programs.
+/// * crate_type: Kind of file that other crates use, tests are always programs.
+/// * crate_types: Every kind of file it is compiled to, starts with `crate_type`.
 /// * path: Root source file.
 /// * required_features: Features the package needs for this crate.
 /// * harness: Whether rustc adds a `main` that runs the tests.
@@ -72,6 +73,7 @@ pub struct Target {
     pub kind: TargetKind,
     pub name: String,
     pub crate_type: PackageType,
+    pub crate_types: Vec<PackageType>,
     pub path: PathBuf,
     pub required_features: Vec<String>,
     pub harness: bool,
@@ -117,6 +119,7 @@ impl Target {
             kind,
             name: name.to_string(),
             crate_type,
+            crate_types: vec![crate_type],
             path,
             required_features: Vec::new(),
             harness: true,
@@ -137,12 +140,16 @@ impl Target {
         let lib = lib.unwrap_or(&default);
         let name = lib.name.clone().unwrap_or_else(|| package.replace('-', "_"));
         let path = root.join(lib.path.as_deref().unwrap_or(Path::new("src/lib.rs")));
-        let crate_type = if lib.proc_macro { PackageType::ProcMacro } else { PackageType::Lib };
+
+        // a macro cannot have other types
+        let types = if lib.proc_macro { vec![PackageType::ProcMacro] } else { parse_types(&lib.crate_type, PackageType::Lib) };
+        let crate_type = types[0];
         Self {
+            crate_types: types,
             harness: lib.harness.unwrap_or(true),
             test: lib.test.unwrap_or(true),
             bench: lib.bench.unwrap_or(true),
-            doctest: lib.doctest.unwrap_or(true),
+            doctest: lib.doctest.unwrap_or(true) && crate_type.is_linkable(),
             ..Self::new(TargetKind::Lib, &name, crate_type, path)
         }
     }
@@ -175,12 +182,18 @@ impl Target {
 ///
 /// # Errors
 /// * A section of the manifest has no name, or its file does not exist.
+/// * A crate type does not exist.
 /// * Two crates of the same kind have the same name.
 /// * A source folder cannot be read.
 /// * The program of `default-run` does not exist.
 pub fn find_targets(config: &Config, root: &Path) -> anyhow::Result<Vec<Target>> {
     let package = config.package();
     let mut targets = Vec::new();
+    let lib_types = config.lib().iter().flat_map(|lib| &lib.crate_type);
+    let example_types = config.examples().iter().flat_map(|example| &example.crate_type);
+    for name in lib_types.chain(example_types) {
+        anyhow::ensure!(PackageType::from_name(name).is_some(), "There is no crate type {name:?}");
+    }
     for (kind, listed, auto) in [
         (TargetKind::Bin, config.bins(), package.autobins()),
         (TargetKind::Test, config.tests(), package.autotests()),
@@ -251,22 +264,37 @@ fn configured_target(
     };
     anyhow::ensure!(path.is_file(), "The file {path:?} of the {kind} {name:?} does not exist");
 
-    // like for libraries, other types are compiled to a normal library
-    let crate_type = match section.crate_type.first().map(String::as_str) {
-        None | Some("bin") => PackageType::Bin,
-        _ if kind != TargetKind::Example => PackageType::Bin,
-        Some("cdylib") => PackageType::Cdylib,
-        Some("proc-macro") => PackageType::ProcMacro,
-        Some(_) => PackageType::Lib
-    };
-    let default = Target::new(kind, name, crate_type, path);
+    // only examples can be something else than a program
+    let names = if kind == TargetKind::Example { section.crate_type.as_slice() } else { &[] };
+    let crate_types = parse_types(names, PackageType::Bin);
+    let default = Target::new(kind, name, crate_types[0], path);
     Ok(Target {
+        crate_types,
         required_features: section.required_features.clone(),
         harness: section.harness.unwrap_or(default.harness),
         test: section.test.unwrap_or(default.test),
         bench: section.bench.unwrap_or(default.bench),
         ..default
     })
+}
+
+/// Finds crate types by their names, `default` is used if there are none.  The type that other crates use comes
+/// first.
+fn parse_types(names: &[String], default: PackageType) -> Vec<PackageType> {
+    let mut types = Vec::new();
+    for crate_type in names.iter().filter_map(|name| PackageType::from_name(name)) {
+        if !types.contains(&crate_type) { types.push(crate_type); }
+    }
+    if types.is_empty() { types.push(default); }
+
+    // like cargo, prefer static linking if both are possible
+    types.sort_by_key(|crate_type| match crate_type {
+        PackageType::Bin | PackageType::Lib | PackageType::Rlib | PackageType::ProcMacro => 0,
+        PackageType::Dylib => 1,
+        PackageType::Cdylib => 2,
+        PackageType::Staticlib => 3
+    });
+    types
 }
 
 /// Lists the crates in a folder, these are files and folders with a `main.rs`.
@@ -667,12 +695,18 @@ mod tests {
             ("[[bin]]\npath = \"src/main.rs\"", "A [[bin]] in the manifest has no name"),
             ("[[bin]]\nname = \"x\"", "Cannot find the bin \"x\" at either src/bin/x.rs or src/bin/x/main.rs"),
             ("[[test]]\nname = \"x\"\npath = \"x.rs\"", "of the test \"x\" does not exist"),
+            ("[lib]\ncrate-type = [\"clib\"]", "There is no crate type \"clib\""),
             ("default-run = \"x\"", "default-run program \"x\" does not exist"),
             ("[[bin]]\nname = \"b\"\npath = \"src/main.rs\"\n[[bin]]\nname = \"b\"\npath = \"src/bin/b.rs\"", "Two crates of the kind bin")
         ] {
             let error = message(find(&root, manifest, &["src/main.rs", "src/bin/b.rs"]));
             assert!(error.contains(expected), "{error}");
         }
+
+        // the type that other crates link comes first
+        let types = ["staticlib", "cdylib", "dylib", "lib"].map(str::to_string);
+        let found = parse_types(&types, PackageType::Lib);
+        assert_eq!(found, [PackageType::Lib, PackageType::Dylib, PackageType::Cdylib, PackageType::Staticlib]);
 
         // names are only checked for crates that are compiled
         for (kind, name, is_allowed) in [

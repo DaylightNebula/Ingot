@@ -8,7 +8,7 @@ use crate::{CompilerSettings, Edition, PackageType, TargetKind, canonicalize, is
 
 /// Version of the key and record formats.  Raise it whenever either of them or the arguments for rustc
 /// change, since every project of the user shares these files.
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 
 /// Variables that rustc and the linker read without reporting it.
 const COMPILER_VARIABLES: [&str; 3] = ["MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "RUSTC_BOOTSTRAP"];
@@ -17,12 +17,16 @@ const COMPILER_VARIABLES: [&str; 3] = ["MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "R
 ///
 /// Fields:
 /// * rustc: Full output of `rustc -vV`, includes the commit and host.
+/// * cfgs: Every cfg of the target, these can depend on the processor of this machine.
+/// * rustflags: Arguments of the user for rustc.
+/// * flag_files: Hash of every file in these arguments, see `flag_files`.
+/// * linker: Program that links, if the user chose one.
 /// * environment: Variables that affect every crate, see `compiler_environment`.
 /// * name: Name of the package.
 /// * version: Version of the package.
 /// * source: Checksum of a published package, or a hash of the manifest of a local one.
 /// * crate_name: Name of the crate that is compiled.
-/// * crate_type: Kind of file that is compiled, build scripts are a `Bin`.
+/// * crate_types: Kinds of files that are compiled, build scripts are a `Bin`.
 /// * kind: What the crate is for.
 /// * target: Name of the crate or program in the manifest, can have hyphens.
 /// * path: Root source file, relative to the package.
@@ -37,12 +41,16 @@ const COMPILER_VARIABLES: [&str; 3] = ["MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "R
 #[derive(Debug, Serialize)]
 pub struct BuildUnit<'a> {
     pub rustc: &'a str,
+    pub cfgs: &'a str,
+    pub rustflags: &'a [String],
+    pub flag_files: BTreeMap<PathBuf, Option<String>>,
+    pub linker: Option<&'a Path>,
     pub environment: BTreeMap<&'a str, Option<String>>,
     pub name: &'a str,
     pub version: String,
     pub source: &'a str,
     pub crate_name: &'a str,
-    pub crate_type: PackageType,
+    pub crate_types: &'a [PackageType],
     pub kind: TargetKind,
     pub target: &'a str,
     pub path: String,
@@ -70,7 +78,7 @@ impl BuildUnit<'_> {
     /// * The unit cannot be serialized.
     pub fn slot(&self) -> anyhow::Result<String> {
         let target = (self.kind, self.target, self.is_test);
-        hash_json(&(self.crate_name, self.crate_type, target, self.features, self.settings))
+        hash_json(&(self.crate_name, self.crate_types, target, self.features, self.settings, self.rustflags))
     }
 }
 
@@ -79,6 +87,29 @@ pub fn compiler_environment() -> BTreeMap<&'static str, Option<String>> {
     COMPILER_VARIABLES
         .into_iter()
         .map(|name| (name, env::var(name).ok()))
+        .collect()
+}
+
+/// Hashes the files that arguments for rustc name, for example a linker script.  Nothing else notices if
+/// these change.
+///
+/// # Parameters
+/// * rustflags: Arguments for rustc.
+/// * root: Folder that relative paths start at.
+///
+/// # Errors
+/// * A file cannot be read.
+pub fn flag_files(rustflags: &[String], root: &Path) -> anyhow::Result<BTreeMap<PathBuf, Option<String>>> {
+    // paths can be behind other text, for example `-Clink-arg=-Wl,-T,path` or `-Clink-arg=-Tpath`
+    rustflags
+        .iter()
+        .flat_map(|flag| flag.split(['=', ',']).chain([flag.as_str()]))
+        .flat_map(|part| [Some(part), part.strip_prefix("-T")])
+        .flatten()
+        .filter(|part| part.contains(['/', '\\', '.']))
+        .map(|part| root.join(part))
+        .filter(|file| file.is_file())
+        .map(|file| Ok((file.clone(), hash_path(&file, false)?)))
         .collect()
 }
 
@@ -200,7 +231,7 @@ impl ArtifactRecord {
     /// * key: Key of the unit that was compiled.
     /// * slot: Slot of the unit.
     /// * observed: Inputs that were found while compiling.
-    /// * content: The compiled file.
+    /// * content_hash: Hash of the compiled file.
     /// * portable: Whether the file is free of paths of this machine.
     ///
     /// # Errors
@@ -209,10 +240,10 @@ impl ArtifactRecord {
         key: &str,
         slot: &str,
         observed: ObservedInputs,
-        content: &[u8],
+        content_hash: &str,
         portable: bool
     ) -> anyhow::Result<Self> {
-        let id = hash_json(&(key, &observed, hash_bytes(content)))?;
+        let id = hash_json(&(key, &observed, content_hash))?;
         Ok(Self { key: key.to_string(), slot: slot.to_string(), id, observed, portable })
     }
 }
@@ -308,12 +339,16 @@ mod tests {
     fn unit(settings: &CompilerSettings) -> BuildUnit<'_> {
         BuildUnit {
             rustc: "rustc 1.0.0",
+            cfgs: "unix",
+            rustflags: &[],
+            flag_files: BTreeMap::new(),
+            linker: None,
             environment: BTreeMap::new(),
             name: "a",
             version: "1.0.0".to_string(),
             source: "checksum",
             crate_name: "a",
-            crate_type: PackageType::Lib,
+            crate_types: &[PackageType::Lib],
             kind: TargetKind::Lib,
             target: "a",
             path: "src/lib.rs".to_string(),
@@ -331,6 +366,7 @@ mod tests {
     #[test]
     fn key_is_stable_and_depends_on_every_input() -> anyhow::Result<()> {
         let settings = CompilerSettings::dev();
+        let release = CompilerSettings::release();
         let features = ["x".to_string()];
         let key = unit(&settings).key()?;
         assert_eq!(key, unit(&settings).key()?);
@@ -338,10 +374,14 @@ mod tests {
         // change one input at a time
         let changed = [
             BuildUnit { rustc: "rustc 1.0.1", ..unit(&settings) },
+            BuildUnit { cfgs: "unix\navx2", ..unit(&settings) },
+            BuildUnit { rustflags: &features, ..unit(&settings) },
+            BuildUnit { flag_files: BTreeMap::from([(PathBuf::from("a"), None)]), ..unit(&settings) },
+            BuildUnit { linker: Some(Path::new("ld")), ..unit(&settings) },
             BuildUnit { environment: BTreeMap::from([("SDKROOT", None)]), ..unit(&settings) },
             BuildUnit { version: "1.0.1".to_string(), ..unit(&settings) },
             BuildUnit { source: "other", ..unit(&settings) },
-            BuildUnit { crate_type: PackageType::ProcMacro, ..unit(&settings) },
+            BuildUnit { crate_types: &[PackageType::Lib, PackageType::Cdylib], ..unit(&settings) },
             BuildUnit { kind: TargetKind::Example, ..unit(&settings) },
             BuildUnit { target: "a-b", ..unit(&settings) },
             BuildUnit { path: "src/other.rs".to_string(), ..unit(&settings) },
@@ -351,7 +391,8 @@ mod tests {
             BuildUnit { edition: Edition::E2024, ..unit(&settings) },
             BuildUnit { features: &features, ..unit(&settings) },
             BuildUnit { dependencies: vec![("b".to_string(), "id2".to_string())], ..unit(&settings) },
-            BuildUnit { build_script: Some("digest"), ..unit(&settings) }
+            BuildUnit { build_script: Some("digest"), ..unit(&settings) },
+            BuildUnit { settings: &release, ..unit(&settings) }
         ];
         let mut keys = changed
             .iter()
@@ -361,6 +402,24 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), changed.len() + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn files_in_flags_are_found() -> anyhow::Result<()> {
+        let root = env::temp_dir().join(format!("ingot-flags-{}", std::process::id()));
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("link.ld"), "1")?;
+        let file = root.join("link.ld");
+        let find = |flag: &str| flag_files(&[flag.to_string()], &root);
+        for flag in ["-Clink-arg=-Tlink.ld", "-Clink-arg=-Wl,-T,link.ld", "link.ld", &format!("-Cprofile-use={}", file.display())] {
+            assert_eq!(find(flag)?.into_keys().collect::<Vec<_>>(), [file.clone()], "{flag}");
+        }
+        assert!(find("-Copt-level=3")?.is_empty() && find("-Clink-arg=missing.ld")?.is_empty());
+        let before = find("link.ld")?;
+        fs::write(&file, "2")?;
+        assert_ne!(find("link.ld")?, before);
+        fs::remove_dir_all(&root)?;
         Ok(())
     }
 
@@ -397,7 +456,7 @@ mod tests {
     fn record_id_depends_on_observed_inputs() -> anyhow::Result<()> {
         let mut observed = ObservedInputs::default();
         let create = |observed: &ObservedInputs, content: &str| {
-            ArtifactRecord::new("key", "slot", observed.clone(), content.as_bytes(), true)
+            ArtifactRecord::new("key", "slot", observed.clone(), content, true)
         };
         let first = create(&observed, "")?;
         assert_ne!(first.id, create(&observed, "other")?.id);
