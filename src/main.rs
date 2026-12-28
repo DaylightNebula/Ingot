@@ -3,51 +3,19 @@ use std::{ffi::OsString, path::Path};
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 
-pub mod build_script;
-pub mod build_unit;
-pub mod builder;
-pub mod cargo_config;
-pub mod clean;
-pub mod compiler;
-pub mod config;
-pub mod file_lock;
-pub mod jobs;
-pub mod layout;
-pub mod lock;
-pub mod package;
-pub mod plan;
-pub mod privacy;
-pub mod profile;
+pub mod build;
+pub mod commands;
+pub mod manifest;
 pub mod progress;
-pub mod project;
 pub mod resolver;
-pub mod store;
-pub mod target;
-pub mod test_runner;
-pub mod workspace;
+pub mod storage;
 
-pub use build_script::*;
-pub use build_unit::*;
-pub use builder::*;
-pub use cargo_config::*;
-pub use clean::*;
-pub use compiler::*;
-pub use config::*;
-pub use file_lock::*;
-pub use jobs::*;
-pub use layout::*;
-pub use lock::*;
-pub use package::*;
-pub use plan::*;
-pub use privacy::*;
-pub use profile::*;
+pub use build::*;
+pub use commands::*;
+pub use manifest::*;
 pub use progress::*;
-pub use project::*;
 pub use resolver::*;
-pub use store::*;
-pub use target::*;
-pub use test_runner::*;
-pub use workspace::*;
+pub use storage::*;
 
 /// Arguments of the ingot command line.
 ///
@@ -121,6 +89,9 @@ pub struct FeatureArgs {
 ///   the examples in the documentation.
 /// * Bench: Run the benchmarks of the packages, `bench` has the ones to run.
 /// * Check: Look for errors in the packages without creating their final files.
+/// * Add: Add dependencies to the manifest of a package, `args` has the crates.
+/// * Update: Select the newest versions of the locked `crates`, or of all if there are none.  Only shows
+///   them if `dry_run` is set.
 /// * Clean: Delete the `target` folder of the project.
 /// * CleanAll: Delete everything in the shared folder, `target` folders are kept.
 #[derive(Debug, Subcommand)]
@@ -174,6 +145,18 @@ pub enum Command {
         #[command(flatten)]
         profile: ProfileArgs
     },
+    #[command(about = "Add dependencies to the Cargo.toml of a package")]
+    Add {
+        #[command(flatten)]
+        args: AddArgs
+    },
+    #[command(about = "Update the locked versions of dependencies")]
+    Update {
+        #[arg(value_name = "CRATE", help = "Crates to update as name or name@version, the default is all")]
+        crates: Vec<String>,
+        #[arg(long, help = "Show the new versions without saving them")]
+        dry_run: bool
+    },
     #[command(about = "Delete the target folder of this project")]
     Clean,
     #[command(about = "Delete the shared folder of all projects")]
@@ -208,7 +191,7 @@ impl Command {
                 no_run: run.no_run,
                 ..request
             },
-            Self::Clean | Self::CleanAll => {}
+            Self::Add { .. } | Self::Update { .. } | Self::Clean | Self::CleanAll => {}
         }
         request
     }
@@ -219,7 +202,7 @@ impl Command {
             Self::Bench { profile, .. } => return profile.as_deref().unwrap_or("bench"),
             Self::Build { profile, .. } | Self::Run { profile, .. } | Self::Check { profile, .. } => (profile, "dev"),
             Self::Test { profile, .. } => (profile, "test"),
-            Self::Clean | Self::CleanAll => return "dev"
+            Self::Add { .. } | Self::Update { .. } | Self::Clean | Self::CleanAll => return "dev"
         };
         if args.release { "release" } else { args.profile.as_deref().unwrap_or(default) }
     }
@@ -278,11 +261,23 @@ async fn run(args: Cli, config: CargoSettings) -> anyhow::Result<()> {
     // keep the shared folder from being cleaned during downloads, the builder does this on its own
     let in_use = FileLock::shared(&layout.shared_store().join("in-use")).ok();
 
-    // resolve the chosen packages, like cargo this uses the config of the current folder
-    let registries = Registries::load(&layout.registries(), &std::env::current_dir()?)?;
-    let mut resolver = PackageResolver::new(&layout, lock)
-        .with_registries(registries)
-        .with_patches(load_patches(&workspace)?);
+    // these only change the manifest or the lock file, nothing is compiled
+    match &args.command {
+        Command::Add { args: add } => {
+            return add_dependencies(&workspace, &args.packages, &args.features, add, &layout, lock).await
+        },
+        Command::Update { crates, dry_run } => {
+            // like in cargo, crates can be named with --package too
+            let crates = [crates.as_slice(), &args.packages.package].concat();
+            let mut unlocked = lock.clone();
+            unlocked.unlock(&crates)?;
+            return update_lock(&workspace, &layout, &lock, unlocked, *dry_run).await
+        },
+        _ => {}
+    }
+
+    // resolve the chosen packages
+    let mut resolver = create_resolver(&workspace, &layout, lock)?;
     let mut project = Project::from_workspace(
         &workspace,
         &args.packages,
@@ -337,9 +332,82 @@ async fn run(args: Cli, config: CargoSettings) -> anyhow::Result<()> {
                 .await?;
         },
         // these do not need a project and are already done
-        Command::Clean | Command::CleanAll => {}
+        Command::Add { .. } | Command::Update { .. } | Command::Clean | Command::CleanAll => {}
     }
 
+    Ok(())
+}
+
+/// Creates the resolver of a workspace.  Like cargo this uses the config of the current folder.
+fn create_resolver(workspace: &Workspace, layout: &Layout, lock: LockFile) -> anyhow::Result<PackageResolver> {
+    let registries = Registries::load(&layout.registries(), &std::env::current_dir()?)?;
+    let resolver = PackageResolver::new(layout, lock)
+        .with_registries(registries)
+        .with_patches(load_patches(workspace)?);
+    Ok(resolver)
+}
+
+/// Adds dependencies to the only chosen package.  Its manifest is restored if they cannot be used.
+async fn add_dependencies(
+    workspace: &Workspace,
+    packages: &PackageArgs,
+    features: &FeatureArgs,
+    add: &AddArgs,
+    layout: &Layout,
+    lock: LockFile
+) -> anyhow::Result<()> {
+    let chosen = workspace.select(packages)?;
+    let [(folder, _)] = chosen[..] else {
+        anyhow::bail!(
+            "Dependencies can only be added to one package, choose one of {:?} with --package",
+            chosen.iter().map(|(_, member)| member.config.package().name()).collect::<Vec<_>>()
+        )
+    };
+
+    // locked versions would hide newer ones
+    let mut resolver = create_resolver(workspace, layout, LockFile::default())?;
+    let (before, after) = add.edit(workspace, folder, features, &mut resolver).await?;
+    if add.dry_run {
+        eprintln!("This is a dry run, nothing was changed");
+        return Ok(())
+    }
+
+    // check the new manifest by selecting the versions
+    let manifest = folder.join("Cargo.toml");
+    std::fs::write(&manifest, &after).with_context(|| format!("Failed to write {manifest:?}"))?;
+    let result = match Workspace::load(&manifest) {
+        Ok(workspace) => update_lock(&workspace, layout, &lock, lock.clone(), false).await,
+        Err(error) => Err(error)
+    };
+
+    // do not overwrite what someone else changed in the meantime
+    if result.is_err() && std::fs::read_to_string(&manifest).is_ok_and(|content| content == after) {
+        std::fs::write(&manifest, before).with_context(|| format!("Failed to restore {manifest:?}"))?;
+        eprintln!("Restored {manifest:?}, the new dependencies cannot be used");
+    }
+    result
+}
+
+/// Selects the versions of a workspace, and saves them unless this is a dry run.  Prefers those in `lock`,
+/// and shows what is different from `before`.
+async fn update_lock(
+    workspace: &Workspace,
+    layout: &Layout,
+    before: &LockFile,
+    lock: LockFile,
+    is_dry_run: bool
+) -> anyhow::Result<()> {
+    // optional dependencies are updated too
+    let packages = PackageArgs { workspace: true, ..Default::default() };
+    let features = FeatureArgs { all_features: true, ..Default::default() };
+    let mut resolver = create_resolver(workspace, layout, lock)?;
+    Project::from_workspace(workspace, &packages, &features, &TargetRequest::default(), &mut resolver).await?;
+    if !is_dry_run { resolver.save_lock(layout.lock_file())?; }
+
+    let changes = before.changes_to(resolver.to_lock());
+    for change in &changes { eprintln!("{change}"); }
+    if changes.is_empty() { eprintln!("Every locked version stays the same"); }
+    if is_dry_run { eprintln!("This is a dry run, nothing was changed"); }
     Ok(())
 }
 

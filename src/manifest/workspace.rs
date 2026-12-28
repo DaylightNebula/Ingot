@@ -487,7 +487,7 @@ fn matches_set(set: &str, found: char) -> bool {
 }
 
 /// Gets the relative path that leads from one folder to another.
-fn path_between(from: &Path, to: &Path) -> PathBuf {
+pub(crate) fn path_between(from: &Path, to: &Path) -> PathBuf {
     let shared = from
         .components()
         .zip(to.components())

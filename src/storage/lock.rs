@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path};
 
 use anyhow::Context;
 use reqwest::Url;
@@ -136,6 +136,62 @@ impl LockFile {
             .map(|package| package.checksum.as_str())
     }
 
+    /// Forgets the versions of some crates, so the newest ones that can be used are selected again.
+    ///
+    /// # Parameters
+    /// * specs: Crates to forget, as `name` or `name@version`.  Forgets every crate if there are none.
+    ///
+    /// # Errors
+    /// * A crate is not locked.
+    pub fn unlock(&mut self, specs: &[String]) -> anyhow::Result<()> {
+        if specs.is_empty() { self.packages.clear(); }
+
+        // look for every crate before changing anything, the same one can be named twice
+        let mut forgotten = BTreeSet::new();
+        for spec in specs {
+            let matching = self.packages
+                .iter()
+                .filter(|package| package.matches(spec))
+                .cloned()
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                !matching.is_empty(),
+                "Crate {spec:?} is not in the lock file.  It only has crates from registries that were used \
+                before, git dependencies are updated by every build"
+            );
+            forgotten.extend(matching);
+        }
+        self.packages.retain(|package| !forgotten.contains(package));
+        Ok(())
+    }
+
+    /// Describes how a selection is different from the locked crates, one line for each change.
+    ///
+    /// # Parameters
+    /// * selected: Every package that was selected.
+    pub fn changes_to(&self, selected: &BTreeSet<LockedPackage>) -> Vec<String> {
+        // group the versions that are only in one of them by crate
+        let mut changes = BTreeMap::<_, (Vec<_>, Vec<_>)>::new();
+        for package in self.packages.difference(selected) {
+            changes.entry((&package.name, &package.registry)).or_default().0.push(&package.version);
+        }
+        for package in selected.difference(&self.packages) {
+            changes.entry((&package.name, &package.registry)).or_default().1.push(&package.version);
+        }
+
+        let mut lines = Vec::new();
+        for ((name, _), (removed, added)) in changes {
+            if let ([old], [new]) = (&removed[..], &added[..]) {
+                let action = if new < old { "Downgrading" } else { "Updating" };
+                lines.push(format!("{action} {name} v{old} -> v{new}"));
+                continue
+            }
+            lines.extend(removed.iter().map(|version| format!("Removing {name} v{version}")));
+            lines.extend(added.iter().map(|version| format!("Adding {name} v{version}")));
+        }
+        lines
+    }
+
     /// Gets the commits that were used of git repositories.
     pub fn commits(&self) -> &BTreeSet<LockedCommit> { &self.commits }
 
@@ -185,6 +241,12 @@ impl LockedPackage {
     /// Checks if this is a version of a crate from a registry.
     fn is_from(&self, source: &PackageSource, name: &str) -> bool {
         self.name == name && self.registry.as_deref() == source.registry_url()
+    }
+
+    /// Checks if this is the crate the user named, as `name` or `name@version`.
+    fn matches(&self, spec: &str) -> bool {
+        let (name, version) = spec.split_once('@').unwrap_or((spec, ""));
+        self.name == name && (version.is_empty() || format!("{}.", self.version).starts_with(&format!("{version}.")))
     }
 }
 
@@ -309,6 +371,59 @@ mod tests {
         assert!(lock.packages.is_empty());
 
         fs::remove_dir_all(&folder)?;
+        Ok(())
+    }
+
+    /// Creates a lock file with versions of crates from crates.io.
+    fn lock_of(packages: &[(&str, &str)]) -> anyhow::Result<LockFile> {
+        let mut lock = LockFile::default();
+        for (name, version) in packages {
+            lock.packages.insert(LockedPackage {
+                name: name.to_string(),
+                version: Version::parse(version)?,
+                registry: None,
+                checksum: version.to_string()
+            });
+        }
+        Ok(lock)
+    }
+
+    #[test]
+    fn unlocks_only_what_the_user_named() -> anyhow::Result<()> {
+        let all = [("a", "1.0.0"), ("a", "2.1.0"), ("b", "1.0.0")];
+        for (specs, kept) in [
+            (&[][..], &[][..]),
+            (&["a"], &all[2..]),
+            (&["a@2"], &[all[0], all[2]]),
+            (&["a@1.0.0", "a", "b"], &[])
+        ] {
+            let mut lock = lock_of(&all)?;
+            lock.unlock(&specs.iter().map(|spec| spec.to_string()).collect::<Vec<_>>())?;
+            assert_eq!(lock, lock_of(kept)?, "{specs:?}");
+        }
+
+        // nothing is changed if one of them is wrong
+        let mut lock = lock_of(&all)?;
+        for wrong in ["c", "a@3", "a@2.10"] {
+            assert!(lock.unlock(&["b".to_string(), wrong.to_string()]).is_err(), "{wrong}");
+        }
+        assert_eq!(lock, lock_of(&all)?);
+        Ok(())
+    }
+
+    #[test]
+    fn changes_are_described_by_crate() -> anyhow::Result<()> {
+        let before = lock_of(&[("a", "1.0.0"), ("b", "2.0.0"), ("c", "1.0.0"), ("d", "1.0.0"), ("e", "1.0.0")])?;
+        let after = lock_of(&[("a", "1.1.0"), ("b", "1.0.0"), ("d", "1.0.0"), ("e", "1.1.0"), ("e", "2.0.0")])?;
+        assert_eq!(before.changes_to(&after.packages), [
+            "Updating a v1.0.0 -> v1.1.0",
+            "Downgrading b v2.0.0 -> v1.0.0",
+            "Removing c v1.0.0",
+            "Removing e v1.0.0",
+            "Adding e v1.1.0",
+            "Adding e v2.0.0"
+        ]);
+        assert!(after.changes_to(&after.packages).is_empty());
         Ok(())
     }
 

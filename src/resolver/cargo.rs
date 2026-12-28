@@ -439,6 +439,36 @@ impl CargoResolver {
     /// * patches: Every entry of its `[patch]` section.
     pub fn set_patches(&mut self, patches: Vec<Patch>) { self.patches = patches; }
 
+    /// Finds the newest version of a crate in a registry that was not yanked.
+    ///
+    /// Does not select it.  Misses new versions if one that matches `req` is locked.
+    ///
+    /// # Parameters
+    /// * name: Name of the crate.
+    /// * source: Registry of the crate, can be a name.
+    /// * req: Range the version has to be in, `*` leaves out prereleases.
+    ///
+    /// # Errors
+    /// * The registry is not configured, cannot be reached or does not have the crate.
+    /// * No version matches the range.
+    pub async fn find_newest(
+        &mut self,
+        name: &str,
+        source: &PackageSource,
+        req: &VersionReq
+    ) -> anyhow::Result<CrateMetadata> {
+        let key = CrateKey { name: name.to_string(), source: self.registries.find(source)? };
+        self.load_index(&key, req).await?;
+        self.index[&key]
+            .iter()
+            .filter(|entry| !entry.yanked && req.matches(&entry.vers))
+            .max_by_key(|entry| &entry.vers)
+            .cloned()
+            .with_context(|| format!(
+                "No version of {name:?} matches {req}, prereleases have to be named like {name}@1.0.0-alpha"
+            ))
+    }
+
     /// Shows a warning for every patch that the last selection does not use.
     pub fn show_unused_patches(&self) {
         for patch in &self.unused_patches {
@@ -448,6 +478,9 @@ impl CargoResolver {
             );
         }
     }
+
+    /// Gets the crates that `save_lock` saves.
+    pub fn to_lock(&self) -> &BTreeSet<LockedPackage> { &self.to_lock }
 
     /// Saves the selected versions to the lock file, if they changed.
     ///
@@ -2078,6 +2111,25 @@ mod tests {
         assert_eq!(select("1")?, Some(Version::new(1, 1, 0)));
         assert_eq!(select("1.2")?, Some(Version::new(1, 2, 0)));
         assert_eq!(select("1.3")?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_newest_version_is_stable_and_not_yanked() -> anyhow::Result<()> {
+        let mut resolver = CargoResolver::new(reqwest::Client::new(), "local://unused".into(), LockFile::default());
+        let entries = vec![
+            entry(Version::new(1, 9, 0), false),
+            entry(Version::new(1, 10, 0), false),
+            entry(Version::new(1, 11, 0), true),
+            entry(Version::parse("2.0.0-alpha")?, false)
+        ];
+        resolver.index.insert(key("a"), entries);
+
+        for (range, expected) in [("*", "1.10.0"), ("~1.9", "1.9.0"), ("2.0.0-alpha", "2.0.0-alpha")] {
+            let found = resolver.find_newest("a", &PackageSource::Cargo, &VersionReq::parse(range)?).await?;
+            assert_eq!(found.vers.to_string(), expected);
+        }
+        assert!(resolver.find_newest("a", &PackageSource::Cargo, &VersionReq::parse("2")?).await.is_err());
         Ok(())
     }
 

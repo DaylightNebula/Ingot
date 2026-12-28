@@ -9,6 +9,7 @@ nebfs = { path = "../nebfs/nebfs" }
 getset = "0.1.8"
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
+toml_edit = "0.25.22"
 anyhow = "1.0.105"
 tokio = { version = "1.54.2", features = ["full"] }
 semver = { version = "1.0.28", features = ["serde"] }

@@ -30,6 +30,8 @@ project, and examples in `target/debug/examples`. With `--release` they are in `
 | `ingot check` | Looks for errors without creating the final files |
 | `ingot test` | Runs unit tests, integration tests and the examples in the documentation |
 | `ingot bench` | Runs the benchmarks |
+| `ingot add` | Adds dependencies to `Cargo.toml` |
+| `ingot update` | Selects newer versions of the dependencies |
 
 While it works, ingot shows what is resolved, downloaded, compiled and reused, and at the end the
 profile and the time. A terminal also gets a bar with the crates that are compiled at the moment.
@@ -59,6 +61,35 @@ found in the same folders and with the same `Cargo.toml` sections as in cargo, f
 
 If a package has several programs, `ingot run` needs `--bin`, or `default-run` in the `[package]`
 section of `Cargo.toml`.
+
+### Adding and updating dependencies
+`ingot add` uses the newest version of a crate unless you name one, and keeps the comments and format
+of your `Cargo.toml`. If the dependencies cannot be used together, the file is not changed:
+
+```bash
+ingot add semver serde@1.0 --features serde/derive
+```
+
+| Option | What it does |
+| --- | --- |
+| `--dev`, `--build` | Adds to the `dev-dependencies` or `build-dependencies` |
+| `-F`, `--features <list>` | Enables features, written as `crate/feature` if you add several crates |
+| `--no-default-features` | Turns the default features off |
+| `--optional` | Only uses the dependency if a feature enables it |
+| `--rename <name>` | Uses the crate with another name |
+| `--path <folder>` | Adds a local package, its name can be left out |
+| `--git <url>` | Uses a git repository, with `--branch`, `--tag` or `--rev` if needed |
+| `--registry <name>` | Uses another registry than crates.io |
+| `--dry-run` | Shows what would be added, without checking if the dependencies work together |
+| `-p`, `--package <name>` | Chooses the member of a workspace to change |
+
+A crate in `workspace.dependencies` is inherited if you do not name a version. For a crate that already
+is a dependency, only what you name is changed. A new path or git repository replaces its old version.
+
+`ingot update` selects the newest versions that your `Cargo.toml` allows. Name crates to only update
+those, for example `ingot update serde syn@1`, and use `--dry-run` to only see what would change. The versions are saved in `target/ingot.lock`, your
+`Cargo.lock` is never changed. If you have one, its versions are used again after it changes or after
+`ingot clean`. Git dependencies do not need this, every build looks for new commits.
 
 ### Running tests and benchmarks
 Add a text to only run the tests with that in their name, and arguments for the test programs after

@@ -217,7 +217,7 @@ mod tests {
         let folder = test_folder("lock-killed")?;
         let path = folder.join("lock");
         let mut holder = Command::new(env::current_exe()?)
-            .args(["--exact", "file_lock::tests::holds_a_lock_for_another_test", "--nocapture"])
+            .args(["--exact", "storage::file_lock::tests::holds_a_lock_for_another_test", "--nocapture"])
             .env("INGOT_TEST_LOCK", &path)
             .stdout(Stdio::piped())
             .spawn()?;

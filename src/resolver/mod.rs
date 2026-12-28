@@ -3,7 +3,7 @@ use std::{collections::{BTreeSet, HashMap}, path::{Path, PathBuf}};
 use anyhow::Context;
 use semver::{Version, VersionReq};
 
-use crate::{Dependency, GitReference, Layout, LockFile, Package, PackageId, PackageSource};
+use crate::{Dependency, GitReference, Layout, LockFile, LockedPackage, Package, PackageId, PackageSource};
 
 mod cargo;
 mod credentials;
@@ -139,6 +139,24 @@ impl PackageResolver {
         self
     }
 
+    /// Finds the newest version of a crate in a registry, see `CargoResolver::find_newest`.
+    ///
+    /// # Parameters
+    /// * name: Name of the crate.
+    /// * source: Registry of the crate, can be a name.
+    /// * req: Range the version has to be in.
+    ///
+    /// # Errors
+    /// * The registry cannot be used, or has no matching version of the crate.
+    pub async fn find_newest(
+        &mut self,
+        name: &str,
+        source: &PackageSource,
+        req: &VersionReq
+    ) -> anyhow::Result<CrateMetadata> {
+        self.cargo.find_newest(name, source, req).await
+    }
+
     /// Selects the versions of everything a workspace needs, then the features of the chosen packages.
     ///
     /// Git dependencies start with the commit of the last build.  Only the remotes of those that the
@@ -255,6 +273,9 @@ impl PackageResolver {
     ) -> anyhow::Result<(BTreeSet<String>, Vec<Dependency>)> {
         self.cargo.selection(package_id)
     }
+
+    /// Gets the crates that `save_lock` saves.
+    pub fn to_lock(&self) -> &BTreeSet<LockedPackage> { self.cargo.to_lock() }
 
     /// Saves the selected versions and commits to the lock file, if they changed.
     ///
