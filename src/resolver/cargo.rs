@@ -2,7 +2,7 @@ use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque}, fmt, pa
 
 use anyhow::Context;
 use flate2::read::GzDecoder;
-use nebfs::{File, LocalFileBackend, PathElement, VirtualFile, WriteMode};
+use nebfs::{File, PathElement, VirtualFile, WriteMode};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use tar::Archive;
@@ -587,7 +587,8 @@ impl CargoResolver {
         }
 
         // load the manifest, using the defaults cargo has for anything it leaves out
-        let source = std::path::absolute(LocalFileBackend::new()?.resolve_path(&dep_folder))?;
+        let source: PathBuf = (&dep_folder).into();
+        let source = std::path::absolute(source)?;
         let mut manifest = dep_folder.clone();
         manifest.append(PathElement::Path("Cargo.toml".into()));
         let manifest = manifest.read_string(None).await?;
@@ -1774,7 +1775,7 @@ async fn extract_crate(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(target_folder.backend() == "local", "Can only unpack to local folders");
     let crate_name = format!("{}-{}", metadata.name, metadata.vers);
-    let target_folder = LocalFileBackend::new()?.resolve_path(target_folder);
+    let target_folder: PathBuf = target_folder.into();
     let temp = temporary_path(&target_folder);
 
     // unpack on a blocking thread, flate2 and tar are not async
