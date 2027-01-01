@@ -3,14 +3,14 @@ use std::{ffi::OsString, path::Path};
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 
-pub mod build;
+pub mod builder;
 pub mod commands;
 pub mod manifest;
 pub mod progress;
 pub mod resolver;
 pub mod storage;
 
-pub use build::*;
+pub use builder::*;
 pub use commands::*;
 pub use manifest::*;
 pub use progress::*;
