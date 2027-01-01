@@ -185,7 +185,7 @@ mod tests {
     use std::{cell::RefCell, time::Duration};
 
     use super::*;
-    use crate::resolver::test_packages::{message, test_folder};
+    use crate::resolver::test_packages::message;
 
     /// Runs steps that take a moment, returns when each one started and ended.  The step `failing` fails.
     async fn run(needs: &[&[usize]], count: usize, failing: Option<usize>) -> (anyhow::Result<Vec<usize>>, Vec<String>) {
@@ -242,6 +242,7 @@ mod tests {
     #[cfg(unix)]
     fn a_job_server_has_a_byte_for_every_thread() -> anyhow::Result<()> {
         use std::io::Read;
+        use crate::resolver::test_packages::test_folder;
 
         let folder = test_folder("jobserver")?;
         let server = JobServer::create(&folder, 3).context("Failed to create the pipe")?;
